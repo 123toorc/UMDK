@@ -146,8 +146,23 @@ static bool urma_validate_driver(struct dirent *dent)
     }
 
     const char *driver_prefix = "liburma";
+    const char *driver_suffix = ".so";
+    /*
+     * FIX: 原来只检查"长度 >= 3 且前缀是 liburma"，没检查文件名是不是真的
+     * 以 .so 结尾。这会导致 liburma-xxx.so.bak / .so.orig 这类残留备份文件
+     * 也被当成合法 provider 传给 dlopen() —— 备份文件内容本身也是可用的
+     * .so, dlopen 不看扩展名照样能加载成功, 然后跟正版 .so 一起注册成同名
+     * provider (urma_register_provider_ops 完全没有同名去重), 两边 ops
+     * 谁被匹配上纯看内部列表顺序, 行为不确定。
+     * 且因为普通用户对残留备份文件往往没有读权限, dlopen 会因权限被拒而
+     * 静默跳过 (continue, 非致命), 只有 root/sudo 才会真的把它加载进来
+     * 触发这个问题 —— 表现为"不加 sudo 正常, 加了 sudo 就炸", 很容易被
+     * 误判为权限或提权本身的 bug, 实际上是这里校验太松导致的。
+     */
     if (dent->d_type == DT_LNK || dent->d_type == DT_REG) {
-        if (len < strlen(".so") || strncmp(dent->d_name, driver_prefix, strlen(driver_prefix)) != 0) {
+        if (len < strlen(driver_prefix) + strlen(driver_suffix) ||
+            strncmp(dent->d_name, driver_prefix, strlen(driver_prefix)) != 0 ||
+            strcmp(dent->d_name + len - strlen(driver_suffix), driver_suffix) != 0) {
             URMA_LOG_INFO("dent_name=%s is not valid\n", dent->d_name);
             return false;
         }
