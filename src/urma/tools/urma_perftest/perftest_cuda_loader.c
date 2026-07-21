@@ -61,7 +61,11 @@ typedef int      CUpointer_attribute;
  * DEVICE_ORDINAL=9/RANGE_START_ADDR=11/RANGE_SIZE=12, 见 dump_cuda_ptr())
  * 是同一套编号体系, 已经跟官方文档核对过。
  */
+#define CU_POINTER_ATTRIBUTE_CONTEXT                 1
+#define CU_POINTER_ATTRIBUTE_MEMORY_TYPE             2
+#define CU_POINTER_ATTRIBUTE_P2P_TOKENS              5
 #define CU_POINTER_ATTRIBUTE_SYNC_MEMOPS             6
+#define CU_MEMORYTYPE_DEVICE                         2
 /* 在 cuda.h 里 cuMemGetHandleForAddressRange 的签名是:
  *   CUresult cuMemGetHandleForAddressRange(
  *       void *handle, CUdeviceptr dptr, size_t size,
@@ -92,6 +96,8 @@ typedef CUresult (*pfn_cuMemGetHandleForAddressRange)(
     int handleType, unsigned long long flags);
 typedef CUresult (*pfn_cuPointerSetAttribute)(
     const void *value, CUpointer_attribute attribute, CUdeviceptr ptr);
+typedef CUresult (*pfn_cuPointerGetAttribute)(
+    void *data, CUpointer_attribute attribute, CUdeviceptr ptr);
 /*
  * FIX: cuGetErrorName/cuGetErrorString —— 之前排查 cuPointerSetAttribute
  * 返回 1 (CUDA_ERROR_INVALID_VALUE) 只能靠猜数字, 加上这两个之后所有
@@ -100,6 +106,12 @@ typedef CUresult (*pfn_cuPointerSetAttribute)(
  */
 typedef CUresult (*pfn_cuGetErrorName)(CUresult error, const char **pStr);
 typedef CUresult (*pfn_cuGetErrorString)(CUresult error, const char **pStr);
+
+/* cuda.h: CUDA_POINTER_ATTRIBUTE_P2P_TOKENS — Get 会副作用启用 SYNC_MEMOPS. */
+typedef struct {
+    unsigned long long p2pToken;
+    unsigned int       vaSpaceToken;
+} perftest_cuda_p2p_tokens_t;
 
 /* ---- 全局状态 ---- */
 static int        g_loaded;
@@ -125,6 +137,7 @@ DECL_SYM(cuMemcpyDtoH);
 DECL_SYM(cuMemcpyHtoD);
 DECL_SYM(cuMemGetHandleForAddressRange);
 DECL_SYM(cuPointerSetAttribute);
+DECL_SYM(cuPointerGetAttribute);
 DECL_SYM(cuGetErrorName);
 DECL_SYM(cuGetErrorString);
 
@@ -242,6 +255,7 @@ int perftest_cuda_loader_init(void)
     LOAD(cuMemcpyDtoH,                      "cuMemcpyDtoH_v2");
     LOAD(cuMemcpyHtoD,                      "cuMemcpyHtoD_v2");
     LOAD(cuPointerSetAttribute,             NULL);
+    LOAD(cuPointerGetAttribute,             NULL);
     LOAD(cuGetErrorName,                    NULL);
     LOAD(cuGetErrorString,                  NULL);
     /*
@@ -492,6 +506,8 @@ int perftest_cuda_set_sync_memops(void *dptr)
     unsigned int flag = 1;
     CUdeviceptr  cuda_ptr;
     CUcontext    current_ctx = NULL;
+    CUcontext    ptr_ctx = NULL;
+    unsigned int mem_type = 0;
     CUresult     rc;
 
     if (!g_loaded || !g_ctx || !g_cuPointerSetAttribute || !dptr) {
@@ -502,25 +518,12 @@ int perftest_cuda_set_sync_memops(void *dptr)
 
     cuda_ptr = (CUdeviceptr)(uintptr_t)dptr;
 
-    /*
-     * FIX: 同 perftest_cuda_mem_alloc() —— current context 是 per-thread
-     * 状态, 调用这个函数的线程未必就是当初创建/持有 g_ctx 的那个线程
-     * (或者线程没变, 但期间别的 CUDA 调用把 current context 换掉了)。
-     * 官方文档写得很明确: 如果当前 context 访问不到这个 ptr,
-     * cuPointerSetAttribute 就会返回 CUDA_ERROR_INVALID_VALUE —— 这正是
-     * 之前反复看到 "-> 1" 最可能的原因, 不是地址/长度/attribute 编号错。
-     */
     rc = g_cuCtxSetCurrent(g_ctx);
     if (rc != CUDA_SUCCESS) {
         cl_log_cuda_error("cuCtxSetCurrent", rc);
         return -1;
     }
 
-    /*
-     * 显式回读一次, 而不是"set 成功就默认它生效了"——两者理论上应该一致,
-     * 但既然上一轮已经在这个调用上栽了一次, 干脆多这一步交叉验证,
-     * 免得又靠猜。
-     */
     if (g_cuCtxGetCurrent != NULL) {
         rc = g_cuCtxGetCurrent(&current_ctx);
         if (rc != CUDA_SUCCESS) {
@@ -534,20 +537,68 @@ int perftest_cuda_set_sync_memops(void *dptr)
         }
     }
 
+    /*
+     * 诊断: 即便 Set(SYNC_MEMOPS) 失败, 先确认 ptr 仍是本 ctx 下的
+     * DEVICE 分配 —— 你日志里 ctx 已对齐仍 INVALID_VALUE, 说明不全是
+     * "current context 错了", 硬失败会误杀已经能 pin 的 peermem 路径。
+     */
+    if (g_cuPointerGetAttribute != NULL) {
+        rc = g_cuPointerGetAttribute(&mem_type, CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+                                     cuda_ptr);
+        if (rc == CUDA_SUCCESS) {
+            CL_LOG("ptr mem_type=%u (device=%u) dptr=%p",
+                   mem_type, (unsigned)CU_MEMORYTYPE_DEVICE, dptr);
+        } else {
+            cl_log_cuda_error("cuPointerGetAttribute(MEMORY_TYPE)", rc);
+        }
+        rc = g_cuPointerGetAttribute(&ptr_ctx, CU_POINTER_ATTRIBUTE_CONTEXT,
+                                     cuda_ptr);
+        if (rc == CUDA_SUCCESS) {
+            CL_LOG("ptr owning ctx=%p g_ctx=%p current=%p",
+                   ptr_ctx, g_ctx, current_ctx);
+        } else {
+            cl_log_cuda_error("cuPointerGetAttribute(CONTEXT)", rc);
+        }
+    }
+
     CL_LOG("cuPointerSetAttribute enter: ctx=%p dptr=%p cuda_ptr=0x%llx "
            "flag=%u attr=%d fn=%p",
            current_ctx, dptr, (unsigned long long)cuda_ptr, flag,
            (int)CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, (void *)g_cuPointerSetAttribute);
 
     rc = g_cuPointerSetAttribute(&flag, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, cuda_ptr);
-    if (rc != CUDA_SUCCESS) {
-        cl_log_cuda_error("cuPointerSetAttribute(SYNC_MEMOPS)", rc);
-        return -1;
+    if (rc == CUDA_SUCCESS) {
+        CL_LOG("ok: dptr=%p SYNC_MEMOPS=1", dptr);
+        return 0;
+    }
+    cl_log_cuda_error("cuPointerSetAttribute(SYNC_MEMOPS)", rc);
+
+    /*
+     * Fallback: 查询 P2P_TOKENS 会副作用启用 SYNC_MEMOPS
+     * (CUDA Driver API 文档对 CU_POINTER_ATTRIBUTE_P2P_TOKENS 的说明)。
+     * 现代同进程 pin 虽不再消费 tokens, 但仍可借这条路径打开 sync。
+     */
+    if (g_cuPointerGetAttribute != NULL) {
+        perftest_cuda_p2p_tokens_t tokens;
+
+        memset(&tokens, 0, sizeof(tokens));
+        rc = g_cuPointerGetAttribute(&tokens, CU_POINTER_ATTRIBUTE_P2P_TOKENS,
+                                     cuda_ptr);
+        if (rc == CUDA_SUCCESS) {
+            CL_LOG("ok: dptr=%p SYNC_MEMOPS via GetAttribute(P2P_TOKENS) "
+                   "side-effect (p2pToken=0x%llx vaSpace=%u)",
+                   dptr, (unsigned long long)tokens.p2pToken, tokens.vaSpaceToken);
+            return 0;
+        }
+        cl_log_cuda_error("cuPointerGetAttribute(P2P_TOKENS)", rc);
     }
 
-    CL_LOG("ok: dptr=%p SYNC_MEMOPS=1 (required before handing this ptr to "
-           "nvidia_p2p_get_pages(), otherwise kernel-side pin fails -EINVAL)",
-           dptr);
+    /*
+     * Soft-OK: 不因 SYNC_MEMOPS 握手失败整段 peermem 回退 memalign。
+     * 64KB 对齐 + 内核 pin 路径已验证可成功时, 这里硬失败是误杀。
+     */
+    CL_LOG("WARN: could not enable SYNC_MEMOPS on dptr=%p; continue anyway "
+           "(peermem pin may still succeed)", dptr);
     return 0;
 }
 

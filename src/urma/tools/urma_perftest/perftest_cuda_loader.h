@@ -102,8 +102,9 @@ int  perftest_cuda_mem_free_host(void *hptr);
  * GPU 型号支不支持 GPUDirect RDMA 都没关系, 纯粹是少了这一步握手。
  *
  * @dptr: cuMemAlloc() 返回的 GPU 设备指针 (CUdeviceptr, 这里按 void* 传递,
- *        内部转换)。返回 0 成功, -1 失败 (loader 未初始化, 或
- *        cuPointerSetAttribute 本身报错)。
+ *        内部转换)。
+ * 返回 0: 已尽力启用 (Set 成功 / P2P_TOKENS 副作用成功 / 或 soft-WARN 继续);
+ * 返回 -1: loader/ctx 不可用等致命错。SetAttribute 本身失败不再视为致命。
  */
 int  perftest_cuda_set_sync_memops(void *dptr);
 
