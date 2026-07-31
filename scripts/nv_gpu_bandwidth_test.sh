@@ -17,11 +17,13 @@ PY="${ROOT}/scripts/nv_gpu_bandwidth_test.py"
 
 # Default sizes (bytes)
 SIZES=(${SIZES:-1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576})
-# Default concurrent CUDA stream counts
-STREAMS=(${STREAMS:-1 2 4 8})
+# Concurrent CUDA streams / per-stream outstanding queue depth
+STREAMS=(${STREAMS:-1 4 16})
+DEPTH=(${DEPTH:-1 64 256})
 
 sizes_csv="$(IFS=,; echo "${SIZES[*]}")"
 streams_csv="$(IFS=,; echo "${STREAMS[*]}")"
+depth_csv="$(IFS=,; echo "${DEPTH[*]}")"
 
 if ! command -v python3 >/dev/null 2>&1; then
 	echo "ERROR: python3 not found" >&2
