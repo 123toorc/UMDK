@@ -38,10 +38,11 @@ fi
 echo "=== NVIDIA GPU concurrent bandwidth sweep ==="
 echo "sizes(bytes)=${SIZES[*]}"
 echo "streams=${STREAMS[*]}"
+echo "depth=${DEPTH[*]}"
 if command -v nvidia-smi >/dev/null 2>&1; then
 	nvidia-smi --query-gpu=index,name,pci.bus_id,memory.total,pcie.link.gen.current,pcie.link.width.current \
 		--format=csv,noheader 2>/dev/null || true
 	echo
 fi
 
-exec python3 "$PY" --sizes "$sizes_csv" --streams "$streams_csv" "$@"
+exec python3 "$PY" --sizes "$sizes_csv" --streams "$streams_csv" --depth "$depth_csv" "$@"
