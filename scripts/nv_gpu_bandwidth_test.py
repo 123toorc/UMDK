@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-Measure NVIDIA GPU memcpy bandwidth (H2D / D2H / D2D) across message sizes.
+Measure NVIDIA GPU memcpy bandwidth (H2D / D2H / D2D) across message sizes
+and concurrent CUDA streams.
 
 Uses CUDA Driver API via ctypes (libcuda.so.1 only — no nvcc / CUDA toolkit needed).
 
-Example (Tesla V100 PCIe):
+Examples (Tesla V100 PCIe):
+  # single-stream baseline (default sizes 1KiB..1MiB)
   ./scripts/nv_gpu_bandwidth_test.py
-  ./scripts/nv_gpu_bandwidth_test.py --device 0 --iters 200 --warmup 20
-  ./scripts/nv_gpu_bandwidth_test.py --sizes 1024,2048,4096 --csv out.csv
+
+  # concurrent: 1/2/4/8 streams × each size  →  find peak BW per granularity
+  ./scripts/nv_gpu_bandwidth_test.py --streams 1,2,4,8 --csv /tmp/v100_bw.csv
+
+  # also measure bidirectional (H2D+D2H overlapping on half/half streams)
+  ./scripts/nv_gpu_bandwidth_test.py --streams 1,2,4,8 --duplex
+
+  ./scripts/nv_gpu_bandwidth_test.py --device 0 --iters 500 --warmup 50
 """
 
 from __future__ import annotations
@@ -26,13 +34,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 
 CUDA_SUCCESS = 0
 CU_MEMHOSTALLOC_PORTABLE = 0x01
-CU_MEMHOSTALLOC_DEVICEMAP = 0x02
-CU_MEMHOSTALLOC_WRITECOMBINED = 0x04
-
-# cuEventCreate flags
 CU_EVENT_DEFAULT = 0x0
-CU_EVENT_BLOCKING_SYNC = 0x1
-CU_EVENT_DISABLE_TIMING = 0x2
 
 
 class CudaError(RuntimeError):
@@ -71,7 +73,6 @@ class Cuda:
         L = self.lib
 
         def bind(name: str, argtypes, restype=ctypes.c_int):
-            # Prefer _v2 symbols when present (memcpy / memalloc).
             fn = None
             for candidate in (name + "_v2", name):
                 try:
@@ -99,22 +100,10 @@ class Cuda:
             "cuMemAlloc", [ctypes.POINTER(ctypes.c_ulonglong), ctypes.c_size_t]
         )
         self.cuMemFree = bind("cuMemFree", [ctypes.c_ulonglong])
-        self.cuMemAllocHost = bind(
-            "cuMemAllocHost", [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
-        )
         self.cuMemFreeHost = bind("cuMemFreeHost", [ctypes.c_void_p])
         self.cuMemHostAlloc = bind(
             "cuMemHostAlloc",
             [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint],
-        )
-        self.cuMemcpyHtoD = bind(
-            "cuMemcpyHtoD", [ctypes.c_ulonglong, ctypes.c_void_p, ctypes.c_size_t]
-        )
-        self.cuMemcpyDtoH = bind(
-            "cuMemcpyDtoH", [ctypes.c_void_p, ctypes.c_ulonglong, ctypes.c_size_t]
-        )
-        self.cuMemcpyDtoD = bind(
-            "cuMemcpyDtoD", [ctypes.c_ulonglong, ctypes.c_ulonglong, ctypes.c_size_t]
         )
         self.cuMemcpyHtoDAsync = bind(
             "cuMemcpyHtoDAsync",
@@ -181,6 +170,8 @@ DEFAULT_SIZES = (
     1048576,
 )
 
+DEFAULT_STREAMS = (1, 2, 4, 8)
+
 
 def human_bytes(n: int) -> str:
     if n < 1024:
@@ -188,8 +179,28 @@ def human_bytes(n: int) -> str:
     if n < 1024 * 1024:
         return f"{n / 1024:.0f}KiB" if n % 1024 == 0 else f"{n / 1024:.2f}KiB"
     if n < 1024 * 1024 * 1024:
-        return f"{n / (1024 * 1024):.0f}MiB" if n % (1024 * 1024) == 0 else f"{n / (1024 * 1024):.2f}MiB"
+        return (
+            f"{n / (1024 * 1024):.0f}MiB"
+            if n % (1024 * 1024) == 0
+            else f"{n / (1024 * 1024):.2f}MiB"
+        )
     return f"{n / (1024 ** 3):.2f}GiB"
+
+
+def parse_int_list(s: str) -> List[int]:
+    """Parse '1,2,4,8' or '1 2 4 8' into positive ints."""
+    parts = s.replace(" ", ",").split(",")
+    out: List[int] = []
+    for part in parts:
+        if not part:
+            continue
+        n = int(part)
+        if n <= 0:
+            raise argparse.ArgumentTypeError(f"invalid positive int: {part}")
+        out.append(n)
+    if not out:
+        raise argparse.ArgumentTypeError("empty list")
+    return out
 
 
 def parse_sizes(s: str) -> List[int]:
@@ -226,215 +237,336 @@ def parse_sizes(s: str) -> List[int]:
     return out
 
 
-def measure_bandwidth_gbps(
+def measure_concurrent(
     cuda: Cuda,
-    stream: ctypes.c_void_p,
+    streams: Sequence[ctypes.c_void_p],
     start_ev: ctypes.c_void_p,
-    stop_ev: ctypes.c_void_p,
+    stop_evs: Sequence[ctypes.c_void_p],
     nbytes: int,
+    nstreams: int,
     iters: int,
     warmup: int,
-    launch: Callable[[], None],
-) -> Tuple[float, float]:
-    """Return (GB/s binary GiB-based? no — decimal GB/s = 1e9), avg latency us."""
+    launch_round: Callable[[], None],
+) -> Tuple[float, float, float]:
+    """
+    Issue `launch_round()` which enqueues one copy on each of nstreams streams.
+    Aggregate BW = (nbytes * nstreams * iters) / elapsed.
+
+    Returns: (aggregate_GBps, per_copy_us, wall_ms)
+    """
     for _ in range(warmup):
-        launch()
-    cuda.check(cuda.cuStreamSynchronize(stream), "cuStreamSynchronize(warmup)")
+        launch_round()
+    for s in streams[:nstreams]:
+        cuda.check(cuda.cuStreamSynchronize(s), "cuStreamSynchronize(warmup)")
 
-    cuda.check(cuda.cuEventRecord(start_ev, stream), "cuEventRecord(start)")
+    # Record start on stream 0, then flood all streams, then stop on each stream.
+    cuda.check(cuda.cuEventRecord(start_ev, streams[0]), "cuEventRecord(start)")
     for _ in range(iters):
-        launch()
-    cuda.check(cuda.cuEventRecord(stop_ev, stream), "cuEventRecord(stop)")
-    cuda.check(cuda.cuEventSynchronize(stop_ev), "cuEventSynchronize(stop)")
+        launch_round()
+    for i in range(nstreams):
+        cuda.check(
+            cuda.cuEventRecord(stop_evs[i], streams[i]),
+            f"cuEventRecord(stop[{i}])",
+        )
+    for i in range(nstreams):
+        cuda.check(cuda.cuEventSynchronize(stop_evs[i]), f"cuEventSynchronize(stop[{i}])")
 
-    ms = ctypes.c_float()
-    cuda.check(
-        cuda.cuEventElapsedTime(ctypes.byref(ms), start_ev, stop_ev),
-        "cuEventElapsedTime",
-    )
-    total_s = ms.value / 1e3
+    # Elapsed = max over streams of (stop_i - start). start is on stream 0;
+    # CUDA events in the same context are globally ordered in time, so this works.
+    max_ms = 0.0
+    for i in range(nstreams):
+        ms = ctypes.c_float()
+        cuda.check(
+            cuda.cuEventElapsedTime(ctypes.byref(ms), start_ev, stop_evs[i]),
+            f"cuEventElapsedTime[{i}]",
+        )
+        if ms.value > max_ms:
+            max_ms = ms.value
+
+    total_s = max_ms / 1e3
     if total_s <= 0:
-        return 0.0, 0.0
-    total_bytes = nbytes * iters
-    gbps = (total_bytes / total_s) / 1e9  # GB/s (decimal)
-    lat_us = (total_s / iters) * 1e6
-    return gbps, lat_us
+        return 0.0, 0.0, 0.0
+    total_bytes = nbytes * nstreams * iters
+    gbps = (total_bytes / total_s) / 1e9
+    # average time per individual copy
+    per_copy_us = (total_s / iters) * 1e6  # one "round" across all streams
+    return gbps, per_copy_us, max_ms
+
+
+class BenchCtx:
+    """GPU resources sized for max concurrency."""
+
+    def __init__(self, cuda: Cuda, device: int, max_streams: int, max_size: int) -> None:
+        self.cuda = cuda
+        self.max_streams = max_streams
+        self.max_size = max_size
+
+        cuda.check(cuda.cuInit(0), "cuInit")
+        count = ctypes.c_int()
+        cuda.check(cuda.cuDeviceGetCount(ctypes.byref(count)), "cuDeviceGetCount")
+        if count.value <= 0:
+            raise CudaError("no CUDA devices found")
+        if device < 0 or device >= count.value:
+            raise CudaError(f"invalid --device {device}, available 0..{count.value - 1}")
+
+        self.dev = ctypes.c_int()
+        cuda.check(cuda.cuDeviceGet(ctypes.byref(self.dev), device), "cuDeviceGet")
+        name_buf = ctypes.create_string_buffer(256)
+        cuda.check(cuda.cuDeviceGetName(name_buf, 256, self.dev), "cuDeviceGetName")
+        self.dev_name = name_buf.value.decode(errors="replace")
+        self.device = device
+
+        self.ctx = ctypes.c_void_p()
+        cuda.check(cuda.cuCtxCreate(ctypes.byref(self.ctx), 0, self.dev), "cuCtxCreate")
+
+        self.streams: List[ctypes.c_void_p] = []
+        self.stop_evs: List[ctypes.c_void_p] = []
+        for _ in range(max_streams):
+            s = ctypes.c_void_p()
+            cuda.check(cuda.cuStreamCreate(ctypes.byref(s), 0), "cuStreamCreate")
+            self.streams.append(s)
+            ev = ctypes.c_void_p()
+            cuda.check(cuda.cuEventCreate(ctypes.byref(ev), CU_EVENT_DEFAULT), "cuEventCreate")
+            self.stop_evs.append(ev)
+
+        self.start_ev = ctypes.c_void_p()
+        cuda.check(
+            cuda.cuEventCreate(ctypes.byref(self.start_ev), CU_EVENT_DEFAULT),
+            "cuEventCreate(start)",
+        )
+
+        # Per-stream buffers so concurrent copies don't serialize on one allocation.
+        self.d_a: List[ctypes.c_ulonglong] = []
+        self.d_b: List[ctypes.c_ulonglong] = []
+        self.h_pin: List[ctypes.c_void_p] = []
+        for _ in range(max_streams):
+            da = ctypes.c_ulonglong()
+            db = ctypes.c_ulonglong()
+            cuda.check(cuda.cuMemAlloc(ctypes.byref(da), max_size), "cuMemAlloc(d_a)")
+            cuda.check(cuda.cuMemAlloc(ctypes.byref(db), max_size), "cuMemAlloc(d_b)")
+            self.d_a.append(da)
+            self.d_b.append(db)
+            hp = ctypes.c_void_p()
+            cuda.check(
+                cuda.cuMemHostAlloc(
+                    ctypes.byref(hp), max_size, CU_MEMHOSTALLOC_PORTABLE
+                ),
+                "cuMemHostAlloc",
+            )
+            self.h_pin.append(hp)
+
+    def close(self) -> None:
+        c = self.cuda
+        for hp in self.h_pin:
+            c.cuMemFreeHost(hp)
+        for da in self.d_a:
+            c.cuMemFree(da)
+        for db in self.d_b:
+            c.cuMemFree(db)
+        c.cuEventDestroy(self.start_ev)
+        for ev in self.stop_evs:
+            c.cuEventDestroy(ev)
+        for s in self.streams:
+            c.cuStreamDestroy(s)
+        c.cuCtxDestroy(self.ctx)
 
 
 def run_bench(
     device: int,
     sizes: Sequence[int],
+    stream_counts: Sequence[int],
     iters: int,
     warmup: int,
-    pinned: bool,
-    pageable: bool,
+    do_h2d: bool,
+    do_d2h: bool,
+    do_d2d: bool,
+    do_duplex: bool,
 ) -> List[dict]:
+    max_streams = max(stream_counts)
+    max_size = max(sizes)
     cuda = Cuda()
-    cuda.check(cuda.cuInit(0), "cuInit")
+    bench = BenchCtx(cuda, device, max_streams, max_size)
 
-    count = ctypes.c_int()
-    cuda.check(cuda.cuDeviceGetCount(ctypes.byref(count)), "cuDeviceGetCount")
-    if count.value <= 0:
-        raise CudaError("no CUDA devices found")
-    if device < 0 or device >= count.value:
-        raise CudaError(f"invalid --device {device}, available 0..{count.value - 1}")
-
-    dev = ctypes.c_int()
-    cuda.check(cuda.cuDeviceGet(ctypes.byref(dev), device), "cuDeviceGet")
-    name_buf = ctypes.create_string_buffer(256)
-    cuda.check(cuda.cuDeviceGetName(name_buf, 256, dev), "cuDeviceGetName")
-    print(f"Device {device}: {name_buf.value.decode(errors='replace')}")
-    print(f"iters={iters}  warmup={warmup}  pinned={pinned}  pageable={pageable}")
+    print(f"Device {bench.device}: {bench.dev_name}")
+    print(
+        f"iters={iters}  warmup={warmup}  "
+        f"streams={list(stream_counts)}  sizes={ [human_bytes(s) for s in sizes] }"
+    )
+    dirs = []
+    if do_h2d:
+        dirs.append("H2D")
+    if do_d2h:
+        dirs.append("D2H")
+    if do_d2d:
+        dirs.append("D2D")
+    if do_duplex:
+        dirs.append("DUPLEX(H2D+D2H)")
+    print(f"directions={dirs}")
+    print()
+    print(
+        "Aggregate GB/s = (size × streams × iters) / wall_time. "
+        "Higher streams help small packets hide PCIe latency."
+    )
     print()
 
-    ctx = ctypes.c_void_p()
-    cuda.check(cuda.cuCtxCreate(ctypes.byref(ctx), 0, dev), "cuCtxCreate")
+    # Header
+    kind_cols: List[str] = []
+    if do_h2d:
+        kind_cols.append("H2D")
+    if do_d2h:
+        kind_cols.append("D2H")
+    if do_duplex:
+        kind_cols.append("DUPLEX")
+    if do_d2d:
+        kind_cols.append("D2D")
 
-    stream = ctypes.c_void_p()
-    cuda.check(cuda.cuStreamCreate(ctypes.byref(stream), 0), "cuStreamCreate")
-    start_ev = ctypes.c_void_p()
-    stop_ev = ctypes.c_void_p()
-    cuda.check(cuda.cuEventCreate(ctypes.byref(start_ev), CU_EVENT_DEFAULT), "cuEventCreate")
-    cuda.check(cuda.cuEventCreate(ctypes.byref(stop_ev), CU_EVENT_DEFAULT), "cuEventCreate")
-
-    max_size = max(sizes)
-    d_a = ctypes.c_ulonglong()
-    d_b = ctypes.c_ulonglong()
-    cuda.check(cuda.cuMemAlloc(ctypes.byref(d_a), max_size), "cuMemAlloc(d_a)")
-    cuda.check(cuda.cuMemAlloc(ctypes.byref(d_b), max_size), "cuMemAlloc(d_b)")
-
-    host_pinned = ctypes.c_void_p()
-    host_pageable: Optional[ctypes.Array] = None
-    if pinned:
-        # Portable pinned host memory — fair PCIe bandwidth measurement.
-        cuda.check(
-            cuda.cuMemHostAlloc(
-                ctypes.byref(host_pinned),
-                max_size,
-                CU_MEMHOSTALLOC_PORTABLE,
-            ),
-            "cuMemHostAlloc",
-        )
-    if pageable:
-        host_pageable = (ctypes.c_ubyte * max_size)()
+    hdr = [f"{'size':>10}", f"{'size_h':>8}", f"{'streams':>7}"]
+    for k in kind_cols:
+        hdr.append(f"{k+'(GB/s)':>14}")
+        hdr.append(f"{k+'(round_us)':>14}")
+    print(" ".join(hdr))
+    print("-" * len(" ".join(hdr)))
 
     rows: List[dict] = []
-
-    # Header
-    cols = [
-        f"{'size':>10}",
-        f"{'size_h':>8}",
-    ]
-    kinds: List[str] = []
-    if pinned:
-        kinds.extend(["H2D_pin", "D2H_pin"])
-    if pageable:
-        kinds.extend(["H2D_page", "D2H_page"])
-    kinds.append("D2D")
-    for k in kinds:
-        cols.append(f"{k+'(GB/s)':>14}")
-        cols.append(f"{k+'(us)':>12}")
-    print(" ".join(cols))
-    print("-" * len(" ".join(cols)))
+    # Track best aggregate BW per direction for summary
+    best: dict = {k: (0.0, 0, 0) for k in kind_cols}  # dir -> (gbps, size, streams)
 
     try:
         for nbytes in sizes:
-            row: dict = {"size": nbytes, "size_h": human_bytes(nbytes)}
+            for nstreams in stream_counts:
+                row: dict = {
+                    "size": nbytes,
+                    "size_h": human_bytes(nbytes),
+                    "streams": nstreams,
+                }
 
-            def time_one(launch: Callable[[], None]) -> Tuple[float, float]:
-                return measure_bandwidth_gbps(
-                    cuda, stream, start_ev, stop_ev, nbytes, iters, warmup, launch
-                )
-
-            if pinned:
-                hp = host_pinned
-
-                def h2d_pin(hp=hp, n=nbytes):
-                    cuda.check(
-                        cuda.cuMemcpyHtoDAsync(d_a, hp, n, stream),
-                        "cuMemcpyHtoDAsync",
+                def time_dir(launch_round: Callable[[], None]) -> Tuple[float, float]:
+                    gb, round_us, _ = measure_concurrent(
+                        cuda,
+                        bench.streams,
+                        bench.start_ev,
+                        bench.stop_evs,
+                        nbytes,
+                        nstreams,
+                        iters,
+                        warmup,
+                        launch_round,
                     )
+                    return gb, round_us
 
-                def d2h_pin(hp=hp, n=nbytes):
-                    cuda.check(
-                        cuda.cuMemcpyDtoHAsync(hp, d_a, n, stream),
-                        "cuMemcpyDtoHAsync",
-                    )
+                if do_h2d:
+                    def launch_h2d(n=nbytes, ns=nstreams):
+                        for i in range(ns):
+                            cuda.check(
+                                cuda.cuMemcpyHtoDAsync(
+                                    bench.d_a[i], bench.h_pin[i], n, bench.streams[i]
+                                ),
+                                "H2D",
+                            )
 
-                gb, us = time_one(h2d_pin)
-                row["H2D_pin_GBps"] = gb
-                row["H2D_pin_us"] = us
-                gb, us = time_one(d2h_pin)
-                row["D2H_pin_GBps"] = gb
-                row["D2H_pin_us"] = us
+                    gb, us = time_dir(launch_h2d)
+                    row["H2D_GBps"] = gb
+                    row["H2D_round_us"] = us
+                    if gb > best["H2D"][0]:
+                        best["H2D"] = (gb, nbytes, nstreams)
 
-            if pageable and host_pageable is not None:
-                # ctypes array: pass pointer via ctypes.addressof
-                hp_addr = ctypes.cast(
-                    ctypes.addressof(host_pageable), ctypes.c_void_p
-                )
+                if do_d2h:
+                    def launch_d2h(n=nbytes, ns=nstreams):
+                        for i in range(ns):
+                            cuda.check(
+                                cuda.cuMemcpyDtoHAsync(
+                                    bench.h_pin[i], bench.d_a[i], n, bench.streams[i]
+                                ),
+                                "D2H",
+                            )
 
-                def h2d_page(hp=hp_addr, n=nbytes):
-                    cuda.check(
-                        cuda.cuMemcpyHtoDAsync(d_a, hp, n, stream),
-                        "cuMemcpyHtoDAsync(pageable)",
-                    )
+                    gb, us = time_dir(launch_d2h)
+                    row["D2H_GBps"] = gb
+                    row["D2H_round_us"] = us
+                    if gb > best["D2H"][0]:
+                        best["D2H"] = (gb, nbytes, nstreams)
 
-                def d2h_page(hp=hp_addr, n=nbytes):
-                    cuda.check(
-                        cuda.cuMemcpyDtoHAsync(hp, d_a, n, stream),
-                        "cuMemcpyDtoHAsync(pageable)",
-                    )
+                if do_duplex:
+                    # Even streams H2D, odd streams D2H → bidirectional PCIe load.
+                    # Need at least 2 streams; with 1 stream fall back to H2D only counted once.
+                    def launch_duplex(n=nbytes, ns=nstreams):
+                        for i in range(ns):
+                            if i % 2 == 0:
+                                cuda.check(
+                                    cuda.cuMemcpyHtoDAsync(
+                                        bench.d_a[i],
+                                        bench.h_pin[i],
+                                        n,
+                                        bench.streams[i],
+                                    ),
+                                    "DUPLEX-H2D",
+                                )
+                            else:
+                                cuda.check(
+                                    cuda.cuMemcpyDtoHAsync(
+                                        bench.h_pin[i],
+                                        bench.d_a[i],
+                                        n,
+                                        bench.streams[i],
+                                    ),
+                                    "DUPLEX-D2H",
+                                )
 
-                gb, us = time_one(h2d_page)
-                row["H2D_page_GBps"] = gb
-                row["H2D_page_us"] = us
-                gb, us = time_one(d2h_page)
-                row["D2H_page_GBps"] = gb
-                row["D2H_page_us"] = us
+                    gb, us = time_dir(launch_duplex)
+                    row["DUPLEX_GBps"] = gb
+                    row["DUPLEX_round_us"] = us
+                    if gb > best["DUPLEX"][0]:
+                        best["DUPLEX"] = (gb, nbytes, nstreams)
 
-            def d2d(n=nbytes):
-                cuda.check(
-                    cuda.cuMemcpyDtoDAsync(d_b, d_a, n, stream),
-                    "cuMemcpyDtoDAsync",
-                )
+                if do_d2d:
+                    def launch_d2d(n=nbytes, ns=nstreams):
+                        for i in range(ns):
+                            cuda.check(
+                                cuda.cuMemcpyDtoDAsync(
+                                    bench.d_b[i], bench.d_a[i], n, bench.streams[i]
+                                ),
+                                "D2D",
+                            )
 
-            gb, us = time_one(d2d)
-            row["D2D_GBps"] = gb
-            row["D2D_us"] = us
+                    gb, us = time_dir(launch_d2d)
+                    row["D2D_GBps"] = gb
+                    row["D2D_round_us"] = us
+                    if gb > best["D2D"][0]:
+                        best["D2D"] = (gb, nbytes, nstreams)
 
-            parts = [f"{nbytes:10d}", f"{human_bytes(nbytes):>8}"]
-            for k in kinds:
-                key_bw = "D2D_GBps" if k == "D2D" else f"{k}_GBps"
-                key_us = "D2D_us" if k == "D2D" else f"{k}_us"
-                parts.append(f"{row[key_bw]:14.3f}")
-                parts.append(f"{row[key_us]:12.3f}")
-            print(" ".join(parts))
-            rows.append(row)
+                parts = [
+                    f"{nbytes:10d}",
+                    f"{human_bytes(nbytes):>8}",
+                    f"{nstreams:7d}",
+                ]
+                for k in kind_cols:
+                    parts.append(f"{row[f'{k}_GBps']:14.3f}")
+                    parts.append(f"{row[f'{k}_round_us']:14.3f}")
+                print(" ".join(parts))
+                rows.append(row)
+            # blank line between sizes for readability when many stream counts
+            if len(stream_counts) > 1:
+                print()
     finally:
-        if pinned and host_pinned:
-            cuda.cuMemFreeHost(host_pinned)
-        cuda.cuMemFree(d_a)
-        cuda.cuMemFree(d_b)
-        cuda.cuEventDestroy(start_ev)
-        cuda.cuEventDestroy(stop_ev)
-        cuda.cuStreamDestroy(stream)
-        cuda.cuCtxDestroy(ctx)
+        bench.close()
 
+    print("Peak aggregate bandwidth:")
+    for k in kind_cols:
+        gb, sz, ns = best[k]
+        print(f"  {k:8s}  {gb:8.3f} GB/s   @ size={human_bytes(sz):>8}  streams={ns}")
     print()
     print("Notes:")
-    print("  - GB/s = decimal (bytes/s / 1e9). PCIe Gen3 x16 theoretical ~15.75 GB/s.")
-    print("  - V100 PCIe H2D/D2H typically saturates near ~12 GB/s with large pinned transfers.")
-    print("  - Small sizes (<64KiB) are latency-bound; bandwidth climbs with size.")
-    print("  - D2D is on-device HBM2 bandwidth (much higher than PCIe).")
+    print("  - GB/s = decimal (bytes/s / 1e9). PCIe Gen3 x16 theoretical ~15.75 GB/s one-way.")
+    print("  - Small packets: raise --streams to hide launch/PCIe latency and climb toward peak.")
+    print("  - DUPLEX = half streams H2D + half D2H; aggregate can exceed one-way PCIe peak.")
+    print("  - D2D is on-device HBM; concurrent streams help until copy engine / HBM saturates.")
     return rows
 
 
 def write_csv(path: str, rows: List[dict]) -> None:
     if not rows:
         return
-    # stable column order
-    keys = ["size", "size_h"]
+    keys = ["size", "size_h", "streams"]
     for k in rows[0]:
         if k not in keys:
             keys.append(k)
@@ -447,7 +579,10 @@ def write_csv(path: str, rows: List[dict]) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(
-        description="NVIDIA GPU memcpy bandwidth test (H2D / D2H / D2D) over size sweep",
+        description=(
+            "NVIDIA GPU memcpy bandwidth test with concurrent CUDA streams "
+            "(size × concurrency sweep)"
+        ),
     )
     p.add_argument("--device", type=int, default=0, help="CUDA device index (default 0)")
     p.add_argument(
@@ -456,36 +591,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=list(DEFAULT_SIZES),
         help="comma-separated byte sizes (default: 1KiB..1MiB powers of two)",
     )
-    p.add_argument("--iters", type=int, default=200, help="timed iterations per size")
-    p.add_argument("--warmup", type=int, default=20, help="warmup iterations per size")
     p.add_argument(
-        "--no-pinned",
-        action="store_true",
-        help="skip pinned-host H2D/D2H (not recommended)",
+        "--streams",
+        type=parse_int_list,
+        default=list(DEFAULT_STREAMS),
+        help="comma-separated concurrent CUDA stream counts (default: 1,2,4,8)",
+    )
+    p.add_argument("--iters", type=int, default=200, help="timed rounds per (size,streams)")
+    p.add_argument("--warmup", type=int, default=20, help="warmup rounds")
+    p.add_argument(
+        "--no-h2d", action="store_true", help="skip host→device pinned bandwidth"
     )
     p.add_argument(
-        "--pageable",
+        "--no-d2h", action="store_true", help="skip device→host pinned bandwidth"
+    )
+    p.add_argument("--no-d2d", action="store_true", help="skip device→device bandwidth")
+    p.add_argument(
+        "--duplex",
         action="store_true",
-        help="also measure pageable-host H2D/D2H",
+        help="also measure bidirectional (even streams H2D, odd D2H)",
+    )
+    p.add_argument(
+        "--only",
+        choices=("h2d", "d2h", "d2d", "duplex", "pcie"),
+        default="",
+        help="run only one direction group: h2d|d2h|d2d|duplex|pcie(H2D+D2H)",
     )
     p.add_argument("--csv", type=str, default="", help="optional CSV output path")
     args = p.parse_args(argv)
 
-    pinned = not args.no_pinned
-    if not pinned and not args.pageable:
-        # still measure D2D
-        pass
+    do_h2d = not args.no_h2d
+    do_d2h = not args.no_d2h
+    do_d2d = not args.no_d2d
+    do_duplex = args.duplex
 
-    # Host wall-clock fallback note: we use CUDA events for accurate GPU timing.
+    if args.only:
+        do_h2d = do_d2h = do_d2d = do_duplex = False
+        if args.only == "h2d":
+            do_h2d = True
+        elif args.only == "d2h":
+            do_d2h = True
+        elif args.only == "d2d":
+            do_d2d = True
+        elif args.only == "duplex":
+            do_duplex = True
+        elif args.only == "pcie":
+            do_h2d = do_d2h = True
+
+    if max(args.streams) > 64:
+        print("WARNING: >64 streams is usually diminishing returns", file=sys.stderr)
+
     t0 = time.time()
     try:
         rows = run_bench(
             device=args.device,
             sizes=args.sizes,
+            stream_counts=args.streams,
             iters=args.iters,
             warmup=args.warmup,
-            pinned=pinned,
-            pageable=args.pageable,
+            do_h2d=do_h2d,
+            do_d2h=do_d2h,
+            do_d2d=do_d2d,
+            do_duplex=do_duplex,
         )
     except CudaError as e:
         print(f"ERROR: {e}", file=sys.stderr)
