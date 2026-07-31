@@ -39,6 +39,10 @@ DEFAULT_SIZES = (
     262144,
     524288,
     1048576,
+    2097152,
+    4194304,
+    8388608,
+    16777216,
 )
 
 # Fixed concurrency used to measure aggregate BW (not swept unless --verbose).
