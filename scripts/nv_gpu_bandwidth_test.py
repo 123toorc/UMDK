@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-NVIDIA GPU memcpy aggregate bandwidth per message size.
+NVIDIA GPU memcpy aggregate bandwidth + latency per message size.
 
 Floods async H2D/D2H/D2D copies (multi-stream + queue depth) and reports
-one aggregate GB/s number per size.
+one aggregate GB/s and average us/copy per size.
 
   ./scripts/nv_gpu_bandwidth_test.py
   ./scripts/nv_gpu_bandwidth_test.py --duplex --csv /tmp/bw.csv
@@ -18,7 +18,6 @@ import ctypes
 import csv
 import os
 import sys
-import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 
@@ -39,15 +38,15 @@ DEFAULT_SIZES = (
     262144,
     524288,
     1048576,
-    2097152,
-    4194304,
-    8388608,
-    16777216,
 )
 
 # Fixed concurrency used to measure aggregate BW (not swept unless --verbose).
 DEFAULT_STREAMS = 8
 DEFAULT_DEPTH = 128
+
+# One-shot latency: single stream, sync each copy.
+DEFAULT_LAT_ITERS = 200
+DEFAULT_LAT_WARMUP = 20
 
 
 class CudaError(RuntimeError):
@@ -239,8 +238,11 @@ def measure_flood(
     iters: int,
     warmup: int,
     launch_one: Callable[[int], None],
-) -> float:
-    """Return aggregate GB/s = (size × streams × depth × iters) / wall_time."""
+) -> Tuple[float, float]:
+    """
+    Return (aggregate_GBps, us_per_copy).
+    us_per_copy = wall_time / total_copies  (effective avg under flood).
+    """
     copies_per_stream = iters * depth
     total_copies = copies_per_stream * nstreams
 
@@ -276,8 +278,45 @@ def measure_flood(
 
     total_s = max_ms / 1e3
     if total_s <= 0 or total_copies <= 0:
+        return 0.0, 0.0
+    gbps = (nbytes * total_copies / total_s) / 1e9
+    us_copy = (total_s / total_copies) * 1e6
+    return gbps, us_copy
+
+
+def measure_oneshot_lat(
+    cuda: Cuda,
+    stream: ctypes.c_void_p,
+    start_ev: ctypes.c_void_p,
+    stop_ev: ctypes.c_void_p,
+    iters: int,
+    warmup: int,
+    launch_one: Callable[[int], None],
+) -> float:
+    """
+    One-shot latency (us): enqueue one copy on stream 0, sync each time.
+    Closer to 'per-op latency' than flood us/copy.
+    """
+    for _ in range(max(1, warmup)):
+        launch_one(0)
+        cuda.check(cuda.cuStreamSynchronize(stream), "lat warmup sync")
+
+    cuda.check(cuda.cuCtxSynchronize(), "lat pre sync")
+    cuda.check(cuda.cuEventRecord(start_ev, stream), "lat start")
+    for _ in range(iters):
+        launch_one(0)
+        cuda.check(cuda.cuStreamSynchronize(stream), "lat sync")
+    cuda.check(cuda.cuEventRecord(stop_ev, stream), "lat stop")
+    cuda.check(cuda.cuEventSynchronize(stop_ev), "lat stop sync")
+
+    ms = ctypes.c_float()
+    cuda.check(
+        cuda.cuEventElapsedTime(ctypes.byref(ms), start_ev, stop_ev),
+        "lat elapsed",
+    )
+    if iters <= 0 or ms.value <= 0:
         return 0.0
-    return (nbytes * total_copies / total_s) / 1e9
+    return (ms.value * 1e3) / iters  # ms -> us / iters
 
 
 class BenchCtx:
@@ -362,6 +401,8 @@ def run_bench(
     depths: Sequence[int],
     iters: int,
     warmup: int,
+    lat_iters: int,
+    lat_warmup: int,
     do_h2d: bool,
     do_d2h: bool,
     do_d2d: bool,
@@ -386,11 +427,12 @@ def run_bench(
     if verbose:
         print(
             f"# device={bench.device} {bench.dev_name}  "
-            f"streams={list(stream_counts)} depth={list(depths)} iters={iters}",
+            f"streams={list(stream_counts)} depth={list(depths)} "
+            f"iters={iters} lat_iters={lat_iters}",
             file=sys.stderr,
         )
 
-    # Accumulate best aggregate GB/s per size (over streams×depth).
+    # best BW per size; keep matching flood us + oneshot lat for that BW point
     best_by_size: Dict[int, dict] = {}
 
     try:
@@ -398,7 +440,7 @@ def run_bench(
             for nstreams in stream_counts:
                 for depth in depths:
 
-                    def time_dir(launch_one: Callable[[int], None]) -> float:
+                    def time_dir(launch_one: Callable[[int], None]) -> Tuple[float, float]:
                         return measure_flood(
                             cuda,
                             bench.streams,
@@ -412,7 +454,20 @@ def run_bench(
                             launch_one,
                         )
 
-                    measured: Dict[str, float] = {}
+                    def lat_dir(launch_one: Callable[[int], None]) -> float:
+                        return measure_oneshot_lat(
+                            cuda,
+                            bench.streams[0],
+                            bench.start_ev,
+                            bench.stop_evs[0],
+                            lat_iters,
+                            lat_warmup,
+                            launch_one,
+                        )
+
+                    measured_bw: Dict[str, float] = {}
+                    measured_us: Dict[str, float] = {}
+                    measured_lat: Dict[str, float] = {}
 
                     if do_h2d:
                         def launch_h2d(i: int, n=nbytes):
@@ -426,7 +481,10 @@ def run_bench(
                                 "H2D",
                             )
 
-                        measured["H2D"] = time_dir(launch_h2d)
+                        gb, us = time_dir(launch_h2d)
+                        measured_bw["H2D"] = gb
+                        measured_us["H2D"] = us
+                        measured_lat["H2D"] = lat_dir(launch_h2d)
 
                     if do_d2h:
                         def launch_d2h(i: int, n=nbytes):
@@ -440,7 +498,10 @@ def run_bench(
                                 "D2H",
                             )
 
-                        measured["D2H"] = time_dir(launch_d2h)
+                        gb, us = time_dir(launch_d2h)
+                        measured_bw["D2H"] = gb
+                        measured_us["D2H"] = us
+                        measured_lat["D2H"] = lat_dir(launch_d2h)
 
                     if do_duplex:
                         def launch_duplex(i: int, n=nbytes):
@@ -465,7 +526,10 @@ def run_bench(
                                     "DUPLEX-D2H",
                                 )
 
-                        measured["DUPLEX"] = time_dir(launch_duplex)
+                        gb, us = time_dir(launch_duplex)
+                        measured_bw["DUPLEX"] = gb
+                        measured_us["DUPLEX"] = us
+                        measured_lat["DUPLEX"] = lat_dir(launch_duplex)
 
                     if do_d2d:
                         def launch_d2d(i: int, n=nbytes):
@@ -479,7 +543,10 @@ def run_bench(
                                 "D2D",
                             )
 
-                        measured["D2D"] = time_dir(launch_d2d)
+                        gb, us = time_dir(launch_d2d)
+                        measured_bw["D2D"] = gb
+                        measured_us["D2D"] = us
+                        measured_lat["D2D"] = lat_dir(launch_d2d)
 
                     if verbose:
                         parts = [
@@ -489,35 +556,44 @@ def run_bench(
                             f"{depth:6d}",
                         ]
                         for k in kind_cols:
-                            parts.append(f"{measured[k]:10.3f}")
+                            parts.append(f"{measured_bw[k]:10.3f}")
+                            parts.append(f"{measured_lat[k]:10.3f}")
                         print(" ".join(parts), file=sys.stderr)
 
                     cur = best_by_size.get(nbytes)
                     if cur is None:
-                        best_by_size[nbytes] = {
+                        row = {
                             "size": nbytes,
                             "size_h": human_bytes(nbytes),
-                            **{f"{k}_GBps": measured[k] for k in measured},
                         }
+                        for k in measured_bw:
+                            row[f"{k}_GBps"] = measured_bw[k]
+                            row[f"{k}_us"] = measured_us[k]
+                            row[f"{k}_lat_us"] = measured_lat[k]
+                        best_by_size[nbytes] = row
                     else:
-                        for k, v in measured.items():
+                        for k, v in measured_bw.items():
                             key = f"{k}_GBps"
                             if v > cur.get(key, 0.0):
                                 cur[key] = v
+                                cur[f"{k}_us"] = measured_us[k]
+                                cur[f"{k}_lat_us"] = measured_lat[k]
     finally:
         bench.close()
 
     rows = [best_by_size[s] for s in sizes if s in best_by_size]
 
-    # Compact table: one row per size, aggregate GB/s only.
+    # Compact table: BW + one-shot latency per direction
     hdr = [f"{'size':>10}", f"{'size_h':>8}"]
     for k in kind_cols:
         hdr.append(f"{k+'(GB/s)':>12}")
+        hdr.append(f"{k+'(us)':>10}")
     print(" ".join(hdr))
     for row in rows:
         parts = [f"{row['size']:10d}", f"{row['size_h']:>8}"]
         for k in kind_cols:
             parts.append(f"{row[f'{k}_GBps']:12.3f}")
+            parts.append(f"{row[f'{k}_lat_us']:10.3f}")
         print(" ".join(parts))
 
     return rows
@@ -535,7 +611,7 @@ def write_csv(path: str, rows: List[dict]) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(
-        description="Per-size aggregate NVIDIA GPU memcpy bandwidth (GB/s)",
+        description="Per-size NVIDIA GPU memcpy bandwidth (GB/s) and latency (us)",
     )
     p.add_argument("--device", type=int, default=0)
     p.add_argument("--sizes", type=parse_sizes, default=list(DEFAULT_SIZES))
@@ -553,6 +629,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--warmup", type=int, default=5)
+    p.add_argument(
+        "--lat-iters",
+        type=int,
+        default=DEFAULT_LAT_ITERS,
+        help=f"one-shot latency iterations (default: {DEFAULT_LAT_ITERS})",
+    )
+    p.add_argument(
+        "--lat-warmup",
+        type=int,
+        default=DEFAULT_LAT_WARMUP,
+        help=f"one-shot latency warmup (default: {DEFAULT_LAT_WARMUP})",
+    )
     p.add_argument("--no-h2d", action="store_true")
     p.add_argument("--no-d2h", action="store_true")
     p.add_argument("--no-d2d", action="store_true", help="skip D2D (default: measure)")
@@ -596,6 +684,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             depths=args.depth,
             iters=args.iters,
             warmup=args.warmup,
+            lat_iters=args.lat_iters,
+            lat_warmup=args.lat_warmup,
             do_h2d=do_h2d,
             do_d2h=do_d2h,
             do_d2d=do_d2d,
