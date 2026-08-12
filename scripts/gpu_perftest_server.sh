@@ -8,19 +8,10 @@ EID=0
 CTP="--ctp"
 
 test_types=("bw" "lat")
-# 显示名 / 目录名；实际 --gpu-mode 在下面映射
+# 显示名 / 目录名
 # bw: 不跑 Local PCIe(proxy)；lat: 三种都跑
 modes_all=("H2H" "PeerMem" "Local PCIe")
 sizes=(1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576)
-
-gpu_arg_for_mode() {
-    case "$1" in
-        H2H) echo "" ;;
-        PeerMem) echo "--gpu-mode=peermem" ;;
-        "Local PCIe") echo "--gpu-mode=proxy" ;;
-        *) echo "" ;;
-    esac
-}
 
 modes_for_type() {
     case "$1" in
@@ -56,12 +47,11 @@ for t in "${test_types[@]}"; do
     done
 done
 
-# ----- 执行测试（服务器端传递 --gpu-mode）-----
+# ----- 执行测试 -----
 for t in "${test_types[@]}"; do
     sub_cmd="write_${t}_gpu"
     IFS='|' read -r -a modes <<< "$(modes_for_type "$t")"
     for mode in "${modes[@]}"; do
-        gpu_arg="$(gpu_arg_for_mode "$mode")"
         for size in "${sizes[@]}"; do
             # 文件名里空格换成下划线，避免不好处理
             mode_file="${mode// /_}"
@@ -107,12 +97,11 @@ for t in "${test_types[@]}"; do
     done
 done
 
-# ----- 执行测试（服务器端传递 --gpu-mode）-----
+# ----- 执行测试 -----
 for t in "${test_types[@]}"; do
     sub_cmd="write_${t}_gpu"
     IFS='|' read -r -a modes <<< "$(modes_for_type "$t")"
     for mode in "${modes[@]}"; do
-        gpu_arg="$(gpu_arg_for_mode "$mode")"
         for size in "${sizes[@]}"; do
             # 文件名里空格换成下划线，避免不好处理
             mode_file="${mode// /_}"
