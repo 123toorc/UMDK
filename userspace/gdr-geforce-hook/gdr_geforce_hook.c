@@ -171,3 +171,122 @@ _Static_assert(sizeof(nvos64_t) == 48, "NVOS64 size");
 _Static_assert(sizeof(nvos54_t) == 32, "NVOS54 size");
 _Static_assert(sizeof(nv503c_register_vaspace_t) == 16, "REGISTER_VA_SPACE size");
 _Static_assert(sizeof(nv503c_register_vidmem_t) == 32, "REGISTER_VIDMEM size");
+
+/* -------------------------------------------------------------------------- */
+/* Minimal CUDA driver types (CUDA 12.x layout)                               */
+/* -------------------------------------------------------------------------- */
+
+typedef int CUresult;
+typedef int CUdevice;
+typedef unsigned long long CUdeviceptr;
+typedef unsigned long long CUmemGenericAllocationHandle;
+typedef int CUdevice_attribute;
+typedef int CUpointer_attribute;
+typedef int CUmemAllocationGranularity_flags;
+
+#define CUDA_SUCCESS 0
+#define CUDA_ERROR_NOT_SUPPORTED 801
+#define CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED 110
+#define CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_SUPPORTED 116
+#define CU_POINTER_ATTRIBUTE_SYNC_MEMOPS 6
+#define CU_MEM_ALLOCATION_TYPE_PINNED 0x1
+#define CU_MEM_LOCATION_TYPE_DEVICE 0x1
+#define CU_MEM_ACCESS_FLAGS_PROT_READWRITE 0x3
+#define CU_MEM_ALLOC_GRANULARITY_MINIMUM 0x0
+
+typedef struct {
+    int type;
+    int id;
+} CUmemLocation;
+
+typedef struct {
+    unsigned int type;
+    unsigned int requestedHandleTypes;
+    CUmemLocation location;
+    void *win32HandleMetaData;
+    struct {
+        unsigned char compressionType;
+        unsigned char gpuDirectRDMACapable;
+        unsigned short usage;
+        unsigned char reserved[4];
+    } allocFlags;
+} CUmemAllocationProp;
+
+typedef struct {
+    CUmemLocation location;
+    unsigned int flags;
+} CUmemAccessDesc;
+
+/* -------------------------------------------------------------------------- */
+/* State                                                                      */
+/* -------------------------------------------------------------------------- */
+
+typedef CUresult (*fn_cuDeviceGetAttribute)(int *, CUdevice_attribute, CUdevice);
+typedef CUresult (*fn_cuCtxGetDevice)(CUdevice *);
+typedef CUresult (*fn_cuMemAlloc)(CUdeviceptr *, size_t);
+typedef CUresult (*fn_cuMemFree)(CUdeviceptr);
+typedef CUresult (*fn_cuMemGetAllocationGranularity)(size_t *, const CUmemAllocationProp *, CUmemAllocationGranularity_flags);
+typedef CUresult (*fn_cuMemAddressReserve)(CUdeviceptr *, size_t, size_t, CUdeviceptr, unsigned long long);
+typedef CUresult (*fn_cuMemAddressFree)(CUdeviceptr, size_t);
+typedef CUresult (*fn_cuMemCreate)(CUmemGenericAllocationHandle *, size_t, const CUmemAllocationProp *, unsigned long long);
+typedef CUresult (*fn_cuMemRelease)(CUmemGenericAllocationHandle);
+typedef CUresult (*fn_cuMemMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+typedef CUresult (*fn_cuMemUnmap)(CUdeviceptr, size_t);
+typedef CUresult (*fn_cuMemSetAccess)(CUdeviceptr, size_t, const CUmemAccessDesc *, size_t);
+typedef CUresult (*fn_cuPointerSetAttribute)(const void *, CUpointer_attribute, CUdeviceptr);
+typedef int (*fn_ioctl)(int, unsigned long, ...);
+typedef void *(*fn_dlsym)(void *, const char *);
+
+static fn_ioctl real_ioctl;
+static fn_dlsym real_dlsym;
+static fn_cuDeviceGetAttribute real_cuDeviceGetAttribute;
+static fn_cuCtxGetDevice real_cuCtxGetDevice;
+static fn_cuMemAlloc real_cuMemAlloc;
+static fn_cuMemAlloc real_cuMemAlloc_v2;
+static fn_cuMemFree real_cuMemFree;
+static fn_cuMemFree real_cuMemFree_v2;
+static fn_cuMemGetAllocationGranularity real_cuMemGetAllocationGranularity;
+static fn_cuMemAddressReserve real_cuMemAddressReserve;
+static fn_cuMemAddressFree real_cuMemAddressFree;
+static fn_cuMemCreate real_cuMemCreate;
+static fn_cuMemRelease real_cuMemRelease;
+static fn_cuMemMap real_cuMemMap;
+static fn_cuMemUnmap real_cuMemUnmap;
+static fn_cuMemSetAccess real_cuMemSetAccess;
+static fn_cuPointerSetAttribute real_cuPointerSetAttribute;
+
+/*
+ * 运行时状态：全是这次进程 ioctl 抓到的，不是写死的。
+ * target_gpu 来自环境变量 GPUDIRECT_GPU，默认 0。
+ */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int target_gpu;
+static int nv_fd = -1;
+static uint32_t h_client;
+static uint32_t h_device;
+static uint32_t h_subdevice;
+static uint32_t h_vaspace;
+static int n_device;
+static int handles_ready;
+static uint32_t h_tpp;
+static int tpp_ready;
+static int vas_registered;
+
+static int capturing_memory;
+static uint32_t captured_hmemory;
+
+static int quiet;
+static int verbose;
+static int hook_ready;
+
+typedef struct vmm_alloc {
+    CUdeviceptr va;
+    size_t size;
+    CUmemGenericAllocationHandle phys;
+    uint32_t hMemory;
+    int replaced_cumemalloc;
+    struct vmm_alloc *next;
+} vmm_alloc_t;
+
+static vmm_alloc_t *vmm_list;
