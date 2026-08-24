@@ -67,3 +67,107 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
+
+/* -------------------------------------------------------------------------- */
+/* NVIDIA RM ioctl 线规（公开头文件，不是 libcuda 反汇编地址）
+ *
+ * ioctl(fd, _IOWR('F', nr, struct), &packet)
+ *   nr=0x2B RM_ALLOC    新建对象，得到 handle
+ *   nr=0x2A RM_CONTROL  对已有对象发 cmd（例如 0x503c0104）
+ *
+ * class 用来认出 CUDA 正在建什么；handle 本身每次运行都不同。
+ * -------------------------------------------------------------------------- */
+
+#define NV_IOCTL_MAGIC              'F'
+#define NV_ESC_RM_ALLOC_OBJECT      0x28
+#define NV_ESC_RM_CONTROL           0x2A
+#define NV_ESC_RM_ALLOC             0x2B
+#define NVIDIA_RM_MAJOR             195u
+
+#define NV01_DEVICE_0               0x00000080u  /* GPU device */
+#define NV20_SUBDEVICE_0            0x00002080u  /* 0x503c 的 parent */
+#define FERMI_VASPACE_A             0x000090f1u  /* GPU VA space */
+#define NV50_THIRD_PARTY_P2P        0x0000503cu  /* 第三方 P2P 登记本 */
+#define NV01_MEMORY_LOCAL_USER      0x00000040u  /* 物理 FB，REGISTER_VIDMEM 要这个 */
+#define NV01_MEMORY_LOCAL_PHYSICAL  0x000000c2u
+#define NV01_MEMORY_LIST_FBMEM      0x00000082u
+
+#define NV503C_FLAGS_TYPE_BAR1      0x00000001u
+#define NV503C_CTRL_CMD_REGISTER_VA_SPACE  0x503c0102u
+#define NV503C_CTRL_CMD_REGISTER_VIDMEM    0x503c0104u
+#define NV503C_CTRL_CMD_UNREGISTER_VIDMEM  0x503c0105u
+
+#define NV_OK                       0x00000000u
+#define NV_ERR_INSERT_DUPLICATE_NAME 0x00000056u
+
+#define GDR_PAGE                    0x10000ull
+
+/* RM_ALLOC 旧包。GDB 里 x/8wx $x2 看到的就是这类字段。 */
+typedef struct {
+    uint32_t hRoot;
+    uint32_t hObjectParent;
+    uint32_t hObjectNew;
+    uint32_t hClass;
+    uint64_t pAllocParms;
+    uint32_t paramsSize;
+    uint32_t status;
+} __attribute__((aligned(8))) nvos21_t;
+
+typedef struct {
+    uint32_t hRoot;
+    uint32_t hObjectParent;
+    uint32_t hObjectNew;
+    uint32_t hClass;
+    uint64_t pAllocParms;
+    uint64_t pRightsRequested;
+    uint32_t paramsSize;
+    uint32_t flags;
+    uint32_t status;
+} __attribute__((aligned(8))) nvos64_t;
+
+typedef struct {
+    uint32_t hRoot;
+    uint32_t hObjectParent;
+    uint32_t hObjectNew;
+    uint32_t hClass;
+    uint32_t status;
+} nvos05_t;
+
+/* RM_CONTROL。cmd 在偏移 +8，就是你条件断点 *(uint32_t *)($x2+8) 盯的那个。 */
+typedef struct {
+    uint32_t hClient;
+    uint32_t hObject;
+    uint32_t cmd;
+    uint32_t flags;
+    uint64_t params;
+    uint32_t paramsSize;
+    uint32_t status;
+} __attribute__((aligned(8))) nvos54_t;
+
+typedef struct {
+    uint32_t flags;
+} nv503c_alloc_t;
+
+typedef struct {
+    uint32_t hVASpace;
+    uint32_t pad;
+    uint64_t vaSpaceToken;
+} nv503c_register_vaspace_t;
+
+typedef struct {
+    uint32_t hMemory;
+    uint32_t pad;
+    uint64_t address;
+    uint64_t size;
+    uint64_t offset;
+} nv503c_register_vidmem_t;
+
+typedef struct {
+    uint32_t hMemory;
+} nv503c_unregister_vidmem_t;
+
+_Static_assert(sizeof(nvos21_t) == 32, "NVOS21 size");
+_Static_assert(sizeof(nvos64_t) == 48, "NVOS64 size");
+_Static_assert(sizeof(nvos54_t) == 32, "NVOS54 size");
+_Static_assert(sizeof(nv503c_register_vaspace_t) == 16, "REGISTER_VA_SPACE size");
+_Static_assert(sizeof(nv503c_register_vidmem_t) == 32, "REGISTER_VIDMEM size");
