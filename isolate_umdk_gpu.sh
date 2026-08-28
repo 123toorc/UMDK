@@ -49,6 +49,39 @@ copy_matches() {
 	done
 }
 
+# find -print -quit：不要 find|head。后者在 pipefail 下会 SIGPIPE 静默杀脚本。
+first_match() {
+	find "$@" -print -quit 2>/dev/null || true
+}
+
+# awk 'exit' / head 关管道 → ldconfig 收到 SIGPIPE(141) → pipefail 把整个脚本杀掉。
+# 必须把 ldconfig 整段读进变量，再取第一行。
+ldconfig_path_for() {
+	local paths
+	paths=$(ldconfig -p 2>/dev/null | awk -v n="$1" '$1==n { print $NF }') || true
+	[ -z "$paths" ] && return 0
+	printf '%s\n' "${paths%%$'\n'*}"
+}
+
+needed_names() {
+	local obj="$1"
+	# 管道失败不能拖垮 set -o pipefail（readelf 非 ELF / awk 无匹配都正常）
+	if command -v readelf >/dev/null 2>&1; then
+		readelf -d "$obj" 2>/dev/null | awk '/NEEDED/ { gsub(/[\[\]]/,"",$NF); print $NF }' || true
+	else
+		ldd "$obj" 2>/dev/null | awk '/=>/ { print $1 }' || true
+	fi
+}
+
+is_system_skip() {
+	case "$1" in
+	libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libgcc_s.so*| \
+	libstdc++.so*|ld-linux*.so*|libcuda.so*|libnvidia*|linux-vdso.so*)
+		return 0 ;;
+	esac
+	return 1
+}
+
 # ---------- 1. liburma.so* 核心库 ----------
 echo "--- [1/7] liburma.so* (core) ---"
 mapfile -t LIBURMA_CORE < <(find "$BUILD_DIR" -name "liburma.so*" -path "*/urma/lib/urma/core/*" 2>/dev/null)
@@ -86,7 +119,7 @@ echo
 echo "--- [4/7] 测试程序 ---"
 FOUND_BIN=0
 for name in urma_perftest urma_ping urma_admin urma_example; do
-	BIN=$(find "$BUILD_DIR" -type f -executable -name "$name" 2>/dev/null | head -1 || true)
+	BIN=$(first_match "$BUILD_DIR" -type f -executable -name "$name")
 	if [ -n "$BIN" ]; then
 		echo "  copy: $BIN"
 		cp -a "$BIN" "$BIN_DIR/"
@@ -100,51 +133,36 @@ fi
 # ---------- 5. 编译期依赖里、BUILD 树里还有的其它 .so（以及 libummu）----------
 echo
 echo "--- [5/7] 补齐 NEEDED .so（来自本 build；libummu 若只在系统上则冻结一份）---"
-needed_names() {
-	local obj="$1"
-	if command -v readelf >/dev/null 2>&1; then
-		readelf -d "$obj" 2>/dev/null | awk '/NEEDED/ { gsub(/[\[\]]/,"",$NF); print $NF }'
-	else
-		ldd "$obj" 2>/dev/null | awk '/=>/ { print $1 }'
-	fi
-}
-
-is_system_skip() {
-	case "$1" in
-	libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libgcc_s.so*| \
-	libstdc++.so*|ld-linux*.so*|libcuda.so*|libnvidia*|linux-vdso.so*)
-		return 0 ;;
-	esac
-	return 1
-}
-
 copy_needed_from_build_or_freeze() {
 	local obj="$1"
-	local name src
+	local name src real
 	while read -r name; do
 		[ -n "$name" ] || continue
 		is_system_skip "$name" && continue
 		[ -e "$LIB_DIR/$name" ] && continue
 		[ -e "$PROV_DIR/$name" ] && continue
-		src=$(find "$BUILD_DIR" -name "$name" 2>/dev/null | head -1 || true)
+		src=$(first_match "$BUILD_DIR" -name "$name")
 		if [ -n "$src" ]; then
 			echo "  copy from build: $src"
 			cp -a "$src" "$LIB_DIR/"
-			# 连同同目录版本化文件一起带走
-			copy_matches "$LIB_DIR" "$(dirname "$src")/${name%.*}"* 2>/dev/null || true
 			continue
 		fi
 		# libummu 不在 UMDK 仓库里编，但 liburma-udma.so 链它。
 		# 拷进隔离目录，避免和以后系统升级搅在一起；不是 UMDK 产物。
-		if [ "$name" = "libummu.so" ] || [[ "$name" == libummu.so* ]]; then
-			src=$(ldconfig -p 2>/dev/null | awk -v n="$name" '$1==n { print $NF; exit }')
+		if [[ "$name" == libummu.so* ]]; then
+			src=$(ldconfig_path_for "$name")
 			if [ -z "$src" ] || [ ! -e "$src" ]; then
-				src=$(find /usr/lib64 /usr/lib /usr/local/lib /usr/local/lib64 -name "$name" 2>/dev/null | head -1 || true)
+				src=$(first_match /usr/lib64 /usr/lib /usr/local/lib /usr/local/lib64 -name "$name")
 			fi
 			if [ -n "$src" ] && [ -e "$src" ]; then
-				echo "  freeze libummu (kernel userspace, not UMDK): $src"
-				cp -a "$src" "$LIB_DIR/"
-				copy_matches "$LIB_DIR" "$(dirname "$src")"/libummu.so* 2>/dev/null || true
+				# 解引用后再拷：系统上 libummu.so.1 经常是指向 /usr/lib64 的绝对 symlink。
+				real=$(readlink -f "$src" 2>/dev/null || true)
+				[ -n "$real" ] && [ -e "$real" ] || real=$src
+				echo "  freeze libummu (kernel userspace, not UMDK): $real"
+				cp -a "$real" "$LIB_DIR/$(basename "$real")"
+				if [ "$(basename "$real")" != "$name" ]; then
+					ln -sfn "$(basename "$real")" "$LIB_DIR/$name"
+				fi
 			else
 				echo "  警告: $obj 需要 $name，BUILD 和系统都没找到" >&2
 			fi
@@ -180,7 +198,7 @@ if [ "$GDR_COPIED" -eq 0 ] && [ -n "${GDRCOPY_PREFIX:-}" ]; then
 		copy_gdrapi_from "$GDRCOPY_PREFIX/lib64/libgdrapi.so.2" || true
 fi
 if [ "$GDR_COPIED" -eq 0 ]; then
-	src=$(find "$BUILD_DIR" -name "libgdrapi.so*" 2>/dev/null | head -1 || true)
+	src=$(first_match "$BUILD_DIR" -name "libgdrapi.so*")
 	[ -n "$src" ] && copy_gdrapi_from "$src" || true
 fi
 if [ "$GDR_COPIED" -eq 0 ]; then
