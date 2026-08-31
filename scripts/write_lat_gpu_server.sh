@@ -1,64 +1,65 @@
-#!/usr/bin/env bash
-# SPDX-License-Identifier: MIT
+#!/bin/bash
 #
-# write_lat_gpu 服务端矩阵脚本
+# write_gpu 服务端矩阵脚本
+# 与 write_lat_gpu_client.sh 按相同顺序跑:
+#   test_type -> server_mode -> client_mode -> size
 #
-# 与客户端脚本按相同顺序跑 9 组:
-#   server gpu-mode = {default, peermem, proxy}
-#   × client gpu-mode = {default, peermem, proxy}
+# 用法: 先启动本脚本, 再启动客户端.
 #
-# 用法:
-#   1. 先在服务端启动本脚本
-#   2. 再在客户端启动 write_lat_gpu_client.sh
-#
-# default = 不加 --gpu-mode (memalign)
+# H2H          = 不加 --gpu-mode
+# PeerMem      = --gpu-mode=peermem
+# Local PCIe   = --gpu-mode=proxy
 #
 # 每个 log 前两行:
 #   1) 客户端命令
 #   2) 服务端命令
-# 其后空一行, 再接本次 urma_perftest 输出.
-#
-# 可用环境变量覆盖:
-#   UMDK_DIR  DEV  SIZE  N  I  EID  SERVER_IP  INTER_RUN_SLEEP
 
-UMDK_DIR="${UMDK_DIR:-/home/tong/umdk_gpu_isolated}"
-BASE_CMD="${UMDK_DIR}/run.sh ${UMDK_DIR}/bin/urma_perftest"
-DEV="${DEV:-udmac0d1e2}"
-SIZE="${SIZE:-4096}"
+SERVER_IP="${SERVER_IP:-141.61.84.151}"
+BASE_CMD="/home/tong/umdk_gpu_isolated/run.sh /home/tong/umdk_gpu_isolated/bin/urma_perftest"
+DEV="${DEV:-udmac1d1e2}"
 N="${N:-50000}"
 I="${I:-0}"
 EID="${EID:-0}"
 CTP="--ctp"
-SERVER_IP="${SERVER_IP:-141.61.84.151}"
-INTER_RUN_SLEEP="${INTER_RUN_SLEEP:-3}"
-SUB_CMD="write_lat_gpu"
 
-modes=("default" "peermem" "proxy")
+# 两边必须一致
+test_types=("bw" "lat")
+# bw: 不跑 Local PCIe(proxy)；lat: 三种都跑
+sizes=(1024 2048 4096 8192 16384 32768 65536 131072 262144 524288 1048576)
 
 gpu_arg_for_mode() {
     case "$1" in
-        default) echo "" ;;
-        peermem) echo "--gpu-mode=peermem" ;;
-        proxy) echo "--gpu-mode=proxy" ;;
+        H2H) echo "" ;;
+        PeerMem) echo "--gpu-mode=peermem" ;;
+        "Local PCIe") echo "--gpu-mode=proxy" ;;
         *) echo "" ;;
     esac
 }
 
-# 折叠多余空格, 方便 log 里复制命令
+modes_for_type() {
+    case "$1" in
+        bw) echo "H2H|PeerMem" ;;
+        lat) echo "H2H|PeerMem|Local PCIe" ;;
+        *) echo "H2H|PeerMem|Local PCIe" ;;
+    esac
+}
+
 fmt_cmd() {
     echo "$1" | tr -s ' '
 }
 
 build_server_cmd() {
-    local gpu_arg
-    gpu_arg="$(gpu_arg_for_mode "$1")"
-    fmt_cmd "sudo $BASE_CMD $SUB_CMD $gpu_arg -d $DEV -s $SIZE -n $N -I $I --eid_idx $EID $CTP"
+    local sub_cmd="$1"
+    local gpu_arg="$2"
+    local size="$3"
+    fmt_cmd "$BASE_CMD $sub_cmd $gpu_arg -d $DEV -s $size -n $N -I $I --eid_idx $EID $CTP"
 }
 
 build_client_cmd() {
-    local gpu_arg
-    gpu_arg="$(gpu_arg_for_mode "$1")"
-    fmt_cmd "sudo $BASE_CMD $SUB_CMD $gpu_arg -d $DEV -s $SIZE -n $N -I $I --eid_idx $EID $CTP -S $SERVER_IP"
+    local sub_cmd="$1"
+    local gpu_arg="$2"
+    local size="$3"
+    fmt_cmd "$BASE_CMD $sub_cmd $gpu_arg -d $DEV -s $size -n $N -I $I --eid_idx $EID $CTP -S $SERVER_IP -J 1"
 }
 
 # ----- 自动创建递增运行目录 -----
@@ -80,69 +81,48 @@ mkdir -p "$RUN_DIR"
 echo "====> 本次结果将保存在: $RUN_DIR"
 
 # ----- 创建内部目录结构 -----
-for srv_mode in "${modes[@]}"; do
-    mkdir -p "$RUN_DIR/server_results/lat/$srv_mode"
-done
-
-echo "============================================================"
-echo " write_lat_gpu SERVER  3x3 matrix (9 runs)"
-echo " DEV=$DEV  SIZE=$SIZE  N=$N"
-echo " 请先启动本脚本, 再启动客户端"
-echo "============================================================"
-
-run_idx=0
-pass=0
-fail=0
-failed_cases=()
-
-for srv_mode in "${modes[@]}"; do
-    for cli_mode in "${modes[@]}"; do
-        run_idx=$((run_idx + 1))
+for t in "${test_types[@]}"; do
+    IFS='|' read -r -a modes <<< "$(modes_for_type "$t")"
+    for srv_mode in "${modes[@]}"; do
         srv_file="${srv_mode// /_}"
-        cli_file="${cli_mode// /_}"
-        logfile="$RUN_DIR/server_results/lat/$srv_mode/server_${srv_file}_cli_${cli_file}_${SIZE}.log"
-
-        server_cmd="$(build_server_cmd "$srv_mode")"
-        client_cmd="$(build_client_cmd "$cli_mode")"
-
-        echo
-        echo "[$(date)] [${run_idx}/9] Starting server: srv_mode=$srv_mode, cli_mode=$cli_mode, size=$SIZE"
-        echo "  client: $client_cmd"
-        echo "  server: $server_cmd"
-        echo "  log: $logfile"
-
-        echo "$client_cmd" > "$logfile"
-        echo "$server_cmd" >> "$logfile"
-        printf "\n" >> "$logfile"
-
-        # shellcheck disable=SC2086
-        $server_cmd >> "$logfile" 2>&1
-        rc=$?
-
-        if [ "$rc" -eq 0 ]; then
-            echo "[$(date)] [${run_idx}/9] PASS  server=$srv_mode client=$cli_mode" | tee -a "$logfile"
-            pass=$((pass + 1))
-        else
-            echo "[$(date)] [${run_idx}/9] FAIL  server=$srv_mode client=$cli_mode  rc=$rc" | tee -a "$logfile"
-            fail=$((fail + 1))
-            failed_cases+=("server=$srv_mode client=$cli_mode rc=$rc")
-        fi
-
-        if [ "$run_idx" -lt 9 ]; then
-            echo "sleep ${INTER_RUN_SLEEP}s before next listen ..."
-            sleep "$INTER_RUN_SLEEP"
-        fi
+        for cli_mode in "${modes[@]}"; do
+            cli_file="${cli_mode// /_}"
+            mkdir -p "$RUN_DIR/server_results/$t/srv_${srv_file}_cli_${cli_file}"
+        done
     done
 done
 
-echo
-echo "============================================================"
-echo "[$(date)] All server tests completed. Results in: $RUN_DIR"
-echo " SERVER done: ${pass} pass, ${fail} fail  (total ${run_idx})"
-if [ "$fail" -gt 0 ]; then
-    echo " failed:"
-    printf '  - %s\n' "${failed_cases[@]}"
-fi
-echo "============================================================"
+echo "请先启动本脚本, 再启动客户端. 循环: type -> server_mode -> client_mode -> size"
 
-[ "$fail" -eq 0 ]
+for t in "${test_types[@]}"; do
+    sub_cmd="write_${t}_gpu"
+    IFS='|' read -r -a modes <<< "$(modes_for_type "$t")"
+    for srv_mode in "${modes[@]}"; do
+        srv_gpu_arg="$(gpu_arg_for_mode "$srv_mode")"
+        srv_file="${srv_mode// /_}"
+        for cli_mode in "${modes[@]}"; do
+            cli_gpu_arg="$(gpu_arg_for_mode "$cli_mode")"
+            cli_file="${cli_mode// /_}"
+            for size in "${sizes[@]}"; do
+                logfile="$RUN_DIR/server_results/$t/srv_${srv_file}_cli_${cli_file}/server_srv_${srv_file}_cli_${cli_file}_${size}.log"
+                server_cmd="$(build_server_cmd "$sub_cmd" "$srv_gpu_arg" "$size")"
+                client_cmd="$(build_client_cmd "$sub_cmd" "$cli_gpu_arg" "$size")"
+
+                echo "[$(date)] Starting server: type=$t, srv_mode=$srv_mode, cli_mode=$cli_mode, size=$size"
+                echo "  client: $client_cmd"
+                echo "  server: $server_cmd"
+
+                echo "$client_cmd" > "$logfile"
+                echo "$server_cmd" >> "$logfile"
+                printf "\n\n" >> "$logfile"
+
+                # shellcheck disable=SC2086
+                $server_cmd >> "$logfile" 2>&1
+
+                echo "[$(date)] Server finished: type=$t, srv_mode=$srv_mode, cli_mode=$cli_mode, size=$size"
+            done
+        done
+    done
+done
+
+echo "[$(date)] All server tests completed. Results in: $RUN_DIR"
