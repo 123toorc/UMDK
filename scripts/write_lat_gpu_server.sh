@@ -11,42 +11,82 @@
 #   1. 先在服务端启动本脚本
 #   2. 再在客户端启动 write_lat_gpu_client.sh
 #
-# default = 不加 --gpu-mode (memalign, 与原 write_lat 等价)
+# default = 不加 --gpu-mode (memalign)
+#
+# 每个 log 前两行:
+#   1) 客户端命令
+#   2) 服务端命令
+# 其后空一行, 再接本次 urma_perftest 输出.
 #
 # 可用环境变量覆盖:
-#   UMDK_DIR  DEV  SIZE  ITERS  INLINE  EID_IDX
-#   INTER_RUN_SLEEP  LOG_DIR
-
-set -uo pipefail
+#   UMDK_DIR  DEV  SIZE  N  I  EID  SERVER_IP  INTER_RUN_SLEEP
 
 UMDK_DIR="${UMDK_DIR:-/home/tong/umdk_gpu_isolated}"
-RUN_SH="${UMDK_DIR}/run.sh"
-PERFTEST="${UMDK_DIR}/bin/urma_perftest"
+BASE_CMD="${UMDK_DIR}/run.sh ${UMDK_DIR}/bin/urma_perftest"
 DEV="${DEV:-udmac0d1e2}"
 SIZE="${SIZE:-4096}"
-ITERS="${ITERS:-50000}"
-INLINE="${INLINE:-0}"
-EID_IDX="${EID_IDX:-0}"
+N="${N:-50000}"
+I="${I:-0}"
+EID="${EID:-0}"
+CTP="--ctp"
+SERVER_IP="${SERVER_IP:-141.61.84.151}"
 INTER_RUN_SLEEP="${INTER_RUN_SLEEP:-3}"
-LOG_DIR="${LOG_DIR:-${UMDK_DIR}/logs/write_lat_gpu_matrix}"
+SUB_CMD="write_lat_gpu"
 
-MODES=(default peermem proxy)
+modes=("default" "peermem" "proxy")
 
-mkdir -p "$LOG_DIR"
-
-gpu_mode_flag() {
-	local mode="$1"
-	if [[ "$mode" == "default" ]]; then
-		return 0
-	fi
-	printf '%s' "--gpu-mode=${mode}"
+gpu_arg_for_mode() {
+    case "$1" in
+        default) echo "" ;;
+        peermem) echo "--gpu-mode=peermem" ;;
+        proxy) echo "--gpu-mode=proxy" ;;
+        *) echo "" ;;
+    esac
 }
+
+# 折叠多余空格, 方便 log 里复制命令
+fmt_cmd() {
+    echo "$1" | tr -s ' '
+}
+
+build_server_cmd() {
+    local gpu_arg
+    gpu_arg="$(gpu_arg_for_mode "$1")"
+    fmt_cmd "sudo $BASE_CMD $SUB_CMD $gpu_arg -d $DEV -s $SIZE -n $N -I $I --eid_idx $EID $CTP"
+}
+
+build_client_cmd() {
+    local gpu_arg
+    gpu_arg="$(gpu_arg_for_mode "$1")"
+    fmt_cmd "sudo $BASE_CMD $SUB_CMD $gpu_arg -d $DEV -s $SIZE -n $N -I $I --eid_idx $EID $CTP -S $SERVER_IP"
+}
+
+# ----- 自动创建递增运行目录 -----
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUNS_DIR="$SCRIPT_DIR/runs"
+mkdir -p "$RUNS_DIR"
+
+max_num=0
+for d in "$RUNS_DIR"/run_*; do
+    if [ -d "$d" ]; then
+        num=$(basename "$d" | cut -d'_' -f2)
+        num=$((10#$num))
+        [ "$num" -gt "$max_num" ] && max_num=$num
+    fi
+done
+next_num=$((max_num + 1))
+RUN_DIR="$RUNS_DIR/$(printf "run_%03d" "$next_num")"
+mkdir -p "$RUN_DIR"
+echo "====> 本次结果将保存在: $RUN_DIR"
+
+# ----- 创建内部目录结构 -----
+for srv_mode in "${modes[@]}"; do
+    mkdir -p "$RUN_DIR/server_results/lat/$srv_mode"
+done
 
 echo "============================================================"
 echo " write_lat_gpu SERVER  3x3 matrix (9 runs)"
-echo " UMDK_DIR=$UMDK_DIR"
-echo " DEV=$DEV  SIZE=$SIZE  ITERS=$ITERS"
-echo " LOG_DIR=$LOG_DIR"
+echo " DEV=$DEV  SIZE=$SIZE  N=$N"
 echo " 请先启动本脚本, 再启动客户端"
 echo "============================================================"
 
@@ -55,52 +95,54 @@ pass=0
 fail=0
 failed_cases=()
 
-for srv_mode in "${MODES[@]}"; do
-	for cli_mode in "${MODES[@]}"; do
-		run_idx=$((run_idx + 1))
-		flag="$(gpu_mode_flag "$srv_mode")"
-		log="${LOG_DIR}/$(printf '%02d' "$run_idx")_srv-${srv_mode}_cli-${cli_mode}.server.log"
+for srv_mode in "${modes[@]}"; do
+    for cli_mode in "${modes[@]}"; do
+        run_idx=$((run_idx + 1))
+        srv_file="${srv_mode// /_}"
+        cli_file="${cli_mode// /_}"
+        logfile="$RUN_DIR/server_results/lat/$srv_mode/server_${srv_file}_cli_${cli_file}_${SIZE}.log"
 
-		echo
-		echo "------------------------------------------------------------"
-		echo " [${run_idx}/9] SERVER gpu-mode=${srv_mode}  (expect CLIENT gpu-mode=${cli_mode})"
-		echo " log: $log"
-		echo "------------------------------------------------------------"
+        server_cmd="$(build_server_cmd "$srv_mode")"
+        client_cmd="$(build_client_cmd "$cli_mode")"
 
-		cmd=(sudo "$RUN_SH" "$PERFTEST" write_lat_gpu)
-		if [[ -n "$flag" ]]; then
-			cmd+=("$flag")
-		fi
-		cmd+=(-d "$DEV" -s "$SIZE" -n "$ITERS" -I "$INLINE" --eid_idx "$EID_IDX" --ctp)
+        echo
+        echo "[$(date)] [${run_idx}/9] Starting server: srv_mode=$srv_mode, cli_mode=$cli_mode, size=$SIZE"
+        echo "  client: $client_cmd"
+        echo "  server: $server_cmd"
+        echo "  log: $logfile"
 
-		printf '+ %s\n' "${cmd[*]}" | tee "$log"
-		"${cmd[@]}" 2>&1 | tee -a "$log"
-		rc=${PIPESTATUS[0]}
+        echo "$client_cmd" > "$logfile"
+        echo "$server_cmd" >> "$logfile"
+        printf "\n" >> "$logfile"
 
-		if [[ "$rc" -eq 0 ]]; then
-			echo "[${run_idx}/9] PASS  server=${srv_mode} client=${cli_mode}" | tee -a "$log"
-			pass=$((pass + 1))
-		else
-			echo "[${run_idx}/9] FAIL  server=${srv_mode} client=${cli_mode}  rc=${rc}" | tee -a "$log"
-			fail=$((fail + 1))
-			failed_cases+=("server=${srv_mode} client=${cli_mode} rc=${rc}")
-		fi
+        # shellcheck disable=SC2086
+        $server_cmd >> "$logfile" 2>&1
+        rc=$?
 
-		if [[ "$run_idx" -lt 9 ]]; then
-			echo "sleep ${INTER_RUN_SLEEP}s before next listen ..."
-			sleep "$INTER_RUN_SLEEP"
-		fi
-	done
+        if [ "$rc" -eq 0 ]; then
+            echo "[$(date)] [${run_idx}/9] PASS  server=$srv_mode client=$cli_mode" | tee -a "$logfile"
+            pass=$((pass + 1))
+        else
+            echo "[$(date)] [${run_idx}/9] FAIL  server=$srv_mode client=$cli_mode  rc=$rc" | tee -a "$logfile"
+            fail=$((fail + 1))
+            failed_cases+=("server=$srv_mode client=$cli_mode rc=$rc")
+        fi
+
+        if [ "$run_idx" -lt 9 ]; then
+            echo "sleep ${INTER_RUN_SLEEP}s before next listen ..."
+            sleep "$INTER_RUN_SLEEP"
+        fi
+    done
 done
 
 echo
 echo "============================================================"
+echo "[$(date)] All server tests completed. Results in: $RUN_DIR"
 echo " SERVER done: ${pass} pass, ${fail} fail  (total ${run_idx})"
-if [[ "$fail" -gt 0 ]]; then
-	echo " failed:"
-	printf '  - %s\n' "${failed_cases[@]}"
+if [ "$fail" -gt 0 ]; then
+    echo " failed:"
+    printf '  - %s\n' "${failed_cases[@]}"
 fi
-echo " logs: $LOG_DIR"
 echo "============================================================"
 
-[[ "$fail" -eq 0 ]]
+[ "$fail" -eq 0 ]
