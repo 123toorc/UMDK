@@ -32,106 +32,137 @@ LOCAL_PCIE_BW_GBPS = 16.0
 DEV_FLAG_RE = re.compile(r'(?:-d|--dev)\s+(\S+)')
 DEV_BANNER_RE = re.compile(r'Device name\s*:\s*(\S+)', re.IGNORECASE)
 
-# 同时含中文 + 拉丁 (1K/2K 标签)
-_FONTS_CJK_AND_LATIN = [
-    'Noto Sans CJK SC',
-    'Noto Sans CJK JP',
-    'Noto Sans SC',
-    'Source Han Sans SC',
-    'WenQuanYi Micro Hei',
-    'WenQuanYi Zen Hei',
-    'Noto Sans CJK TC',
-    'SimHei',
-    'Microsoft YaHei',
-    'PingFang SC',
-    'Arial Unicode MS',
-]
-_FONTS_LATIN = [
+# 文件名关键字：系统里实际 family name 经常和「Noto Sans CJK SC」对不上
+_CJK_FILE_KEYS = (
+    'wqy', 'microhei', 'zenhei', 'noto', 'cjk', 'sourcehan', 'source-han',
+    'simhei', 'simsun', 'uming', 'ukai', 'droid', 'fallback', 'firefly',
+    'arphic', 'wenquanyi',
+)
+_FONT_ROOTS = (
+    '/usr/share/fonts',
+    '/usr/local/share/fonts',
+    os.path.expanduser('~/.fonts'),
+    os.path.expanduser('~/.local/share/fonts'),
+)
+_FONT_EXTS = ('.ttf', '.ttc', '.otf', '.otc')
+_FONTS_LATIN = (
     'DejaVu Sans',
     'Liberation Sans',
     'FreeSans',
     'Nimbus Sans',
-]
-# 有中文、缺 ASCII，只能放回退链末尾
-_FONTS_CJK_INCOMPLETE = [
-    'Droid Sans Fallback',
-]
+)
 
 
-def _available_font_names():
-    return {f.name for f in font_manager.fontManager.ttflist}
+def _iter_system_font_files():
+    for root in _FONT_ROOTS:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _, files in os.walk(root):
+            for fn in files:
+                if fn.lower().endswith(_FONT_EXTS):
+                    yield os.path.join(dirpath, fn)
 
 
-def _first_available(candidates, available):
-    lower = {n.lower(): n for n in available}
-    for name in candidates:
-        if name in available:
-            return name
-        hit = lower.get(name.lower())
-        if hit:
-            return hit
-    return None
+def _looks_cjk_path(path):
+    low = path.lower()
+    return any(k in low for k in _CJK_FILE_KEYS)
 
 
-def _font_has_chars(name, chars):
-    """字体 cmap 是否包含给定字符。找不到或 findfont 落到默认字体则视为没有。"""
+def _probe_font_file(path):
+    """返回 (family_name, has_latin, has_cjk) ；失败则 None。"""
     try:
-        path = font_manager.findfont(
-            font_manager.FontProperties(family=[name]),
-            fallback_to_default=False,
-        )
         ft = font_manager.get_font(path)
-        for ch in chars:
-            if ft.get_char_index(ord(ch)) == 0:
-                return False
-        return True
+        name = ft.family_name
+        has_latin = (
+            ft.get_char_index(ord('1')) != 0
+            and ft.get_char_index(ord('K')) != 0
+        )
+        has_cjk = ft.get_char_index(ord('中')) != 0
+        return name, has_latin, has_cjk
     except Exception:
-        return False
+        return None
+
+
+def _register_font_file(path):
+    try:
+        font_manager.fontManager.addfont(path)
+    except Exception:
+        pass
+
+
+def _latin_from_ttflist():
+    names = {f.name for f in font_manager.fontManager.ttflist}
+    for n in _FONTS_LATIN:
+        if n in names:
+            return n
+    return 'DejaVu Sans'
 
 
 def setup_chinese_font():
     """
-    中英混排字体链:
-      1) 同时含中文+拉丁的字体 (Noto / 文泉驿 / 黑体)
-      2) DejaVu Sans 等拉丁字体 (保证 1K、2K)
-      3) Droid Sans Fallback 仅作中文回退，不当首选
-    装字体:  yum install -y wqy-microhei-fonts
-            apt install -y fonts-noto-cjk fonts-wqy-microhei
-    装完后: rm -rf ~/.cache/matplotlib
-    """
-    available = _available_font_names()
-    cjk = _first_available(_FONTS_CJK_AND_LATIN, available)
-    latin = _first_available(_FONTS_LATIN, available) or 'DejaVu Sans'
-    droid = _first_available(_FONTS_CJK_INCOMPLETE, available)
+    扫描 /usr/share/fonts 等目录，把 CJK ttf/ttc 注册进 matplotlib，
+    不依赖 family 名必须等于 'Noto Sans CJK SC'。
 
-    if cjk and not _font_has_chars(cjk, '1K'):
-        cjk = None
+    首选：同时含中文 + ASCII 的字体（文泉驿 / Noto）
+    否则：DejaVu Sans（1K）+ Droid Sans Fallback（中文回退）
+    """
+    complete = []   # (name, path) 中英都有
+    cjk_only = []   # (name, path) 仅中文（如 Droid Sans Fallback）
+
+    for path in _iter_system_font_files():
+        if not _looks_cjk_path(path):
+            continue
+        probed = _probe_font_file(path)
+        if not probed:
+            continue
+        name, has_latin, has_cjk = probed
+        if not has_cjk:
+            continue
+        _register_font_file(path)
+        if has_latin:
+            complete.append((name, path))
+        else:
+            cjk_only.append((name, path))
+
+    latin = _latin_from_ttflist()
+    # 文泉驿 / Noto 排前面，Droid 不当首选
+    complete.sort(key=lambda x: (0 if 'wenquanyi' in x[0].lower()
+                                 or 'noto' in x[0].lower()
+                                 or 'micro hei' in x[0].lower()
+                                 else 1, x[0].lower()))
 
     stack = []
-    if cjk:
-        stack.append(cjk)
+    chosen = None
+    if complete:
+        chosen = complete[0][0]
+        stack.append(chosen)
     if latin not in stack:
         stack.append(latin)
-    if droid and droid not in stack:
-        stack.append(droid)
+    if cjk_only:
+        droid_name = cjk_only[0][0]
+        if droid_name not in stack:
+            stack.append(droid_name)
 
     plt.rcParams['font.family'] = 'sans-serif'
     plt.rcParams['font.sans-serif'] = stack
     plt.rcParams['axes.unicode_minus'] = False
 
-    if cjk:
-        print(f"matplotlib font: {cjk}  (fallback: {', '.join(stack[1:])})")
-        return cjk
+    n_cjk = len(complete) + len(cjk_only)
+    print(f"matplotlib CJK files registered: {n_cjk}")
+    if chosen:
+        print(f"matplotlib font: {chosen}  (fallback: {', '.join(stack[1:])})")
+        return chosen
 
+    extra = stack[1] if len(stack) > 1 else 'none'
     print(
-        f"matplotlib font: {latin} + {droid or 'no CJK'}  "
-        f"(Droid Sans Fallback 缺 ASCII，不单独使用)"
+        f"matplotlib font: {latin} + {extra}  "
+        f"(未找到含 ASCII 的中文字体，用回退链)"
     )
-    if droid is None:
+    if not cjk_only:
         print(
-            "WARNING: 未找到中文字体，图例中文可能乱码。\n"
-            "  RHEL/CentOS:  yum install -y wqy-microhei-fonts\n"
-            "  Debian/Ubuntu: apt install -y fonts-noto-cjk fonts-wqy-microhei\n"
+            "WARNING: 系统里没有中文字体文件。\n"
+            "  RHEL/CentOS:  sudo yum install -y wqy-microhei-fonts && fc-cache -fv\n"
+            "  Debian/Ubuntu: sudo apt install -y fonts-wqy-microhei fonts-noto-cjk && fc-cache -fv\n"
             "  然后: rm -rf ~/.cache/matplotlib"
         )
     return stack[0]
