@@ -13,6 +13,8 @@
     时长(-D): bytes iters t_avg pps  （仅 t_avg，对应 -m avg）
 - 线性坐标；横坐标按 size 点位等距（标签仍为 1K/2K/...）
 - 目录有啥 mode 就画啥（不跳过 Local PCIe）
+- 自动找 server_results / client_results / 扁平目录下的 .log
+  某个 run 没数据会跳过，不中断其它 run
 - 默认叠加参考线:
     PCIe 3.0
     PCIe 4.0
@@ -99,6 +101,13 @@ REF_STYLE = {
 
 DEV_FLAG_RE = re.compile(r'(?:-d|--dev)\s+(\S+)')
 DEV_BANNER_RE = re.compile(r'Device name\s*:\s*(\S+)', re.IGNORECASE)
+
+_SKIP_PATH_PARTS = {
+    '.', 'server_results', 'client_results',
+    'lat', 'bw', 'write_lat', 'write_bw', 'lat_gpu', 'bw_gpu',
+}
+_BW_PATH_PARTS = {'bw', 'write_bw', 'bw_gpu'}
+_LOG_EXTS = ('.log', '.txt', '.out')
 
 _CJK_FILE_KEYS = (
     'wqy', 'microhei', 'zenhei', 'noto', 'cjk', 'sourcehan', 'source-han',
@@ -300,6 +309,29 @@ def parse_dev_from_log(lines):
     return None
 
 
+def _looks_like_bw_log(lines):
+    text = ''.join(lines)
+    return ('BW average' in text) or ('BW peak' in text) or ('Bandwidth Test' in text)
+
+
+def _looks_like_duration_lat(lines):
+    text = ''.join(lines)
+    return ('t_avg[us]' in text and 'pps' in text) or ('t_avg[usec]' in text and 'pps' in text)
+
+
+def infer_mode(dirpath, run_dir):
+    rel = os.path.relpath(dirpath, run_dir)
+    parts = [p for p in rel.split(os.sep) if p not in _SKIP_PATH_PARTS]
+    if parts:
+        return parts[-1]
+    return os.path.basename(os.path.normpath(run_dir))
+
+
+def _path_is_bw_dir(dirpath):
+    parts = set(dirpath.split(os.sep))
+    return bool(parts & _BW_PATH_PARTS) and 'lat' not in parts
+
+
 def parse_lat_from_log(filepath, metric='avg', verbose=False):
     try:
         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
@@ -309,8 +341,14 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
             print(f"  [ERROR] read {filepath}: {e}")
         return None
 
+    if _looks_like_bw_log(lines):
+        if verbose:
+            print(f"  skip BW log: {filepath}")
+        return None
+
     dev = parse_dev_from_log(lines)
     idx = LAT_METRIC_MAP.get(metric, 5)
+    duration = _looks_like_duration_lat(lines)
 
     for line in reversed(lines):
         stripped = line.lstrip()
@@ -324,8 +362,8 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
         except ValueError:
             continue
 
-        # -D 时长模式: bytes  iterations  t_avg[us]  pps
-        if len(parts) == 4:
+        # -D 时长模式: bytes  iterations  t_avg[us]  pps  (有时 iters 为 0)
+        if duration or len(parts) == 4:
             if metric != 'avg':
                 if verbose:
                     print(f"  [WARN] duration log only has t_avg, skip metric={metric}: {filepath}")
@@ -341,14 +379,15 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
             }
 
         # 迭代模式: bytes iters t_min t_max t_median t_avg t_stdev 99 99.9 99.99 99.999
-        if len(parts) < 11:
+        if len(parts) < 8:
             continue
+        use_idx = idx if idx < len(parts) else 5
+        if use_idx >= len(parts):
+            if verbose:
+                print(f"  [WARN] metric index {idx} out of range in {filepath}")
+            return None
         try:
-            if idx >= len(parts):
-                if verbose:
-                    print(f"  [WARN] metric index {idx} out of range in {filepath}")
-                return None
-            lat_val = float(parts[idx])
+            lat_val = float(parts[use_idx])
             return {
                 'bytes': bytes_val,
                 'lat_val': lat_val,
@@ -361,58 +400,64 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
 
 def collect_data(run_dir, result_type='server', metric='avg', run_tag=None, verbose=False):
     data = []
+    n_logs = 0
     if run_tag is None:
         run_tag = os.path.basename(os.path.normpath(run_dir))
 
+    has_server = os.path.isdir(os.path.join(run_dir, 'server_results'))
+    has_client = os.path.isdir(os.path.join(run_dir, 'client_results'))
+
     for dirpath, _, filenames in os.walk(run_dir):
-        if result_type == 'server' and 'server_results' not in dirpath:
-            continue
-        if result_type == 'client' and 'client_results' not in dirpath:
-            continue
-        if result_type is None and (
-            'server_results' not in dirpath and 'client_results' not in dirpath
-        ):
+        if _path_is_bw_dir(dirpath):
             continue
 
-        parts = dirpath.split(os.sep)
-        try:
-            if 'server_results' in parts:
-                idx = parts.index('server_results')
-            elif 'client_results' in parts:
-                idx = parts.index('client_results')
-            else:
+        if result_type == 'server':
+            if has_server and 'server_results' not in dirpath.split(os.sep):
                 continue
-            if len(parts) <= idx + 2:
+            if (not has_server) and has_client:
                 continue
-            test_type = parts[idx + 1]
-            mode = parts[idx + 2]
-        except ValueError:
-            continue
+        elif result_type == 'client':
+            if has_client and 'client_results' not in dirpath.split(os.sep):
+                continue
+            if (not has_client) and has_server:
+                continue
 
-        if test_type != 'lat':
-            continue
-
+        mode = infer_mode(dirpath, run_dir)
         for fname in filenames:
-            if not fname.endswith('.log'):
+            low = fname.lower()
+            if not low.endswith(_LOG_EXTS):
                 continue
             filepath = os.path.join(dirpath, fname)
+            n_logs += 1
             if verbose:
                 print(f"  Processing: {filepath}")
             result = parse_lat_from_log(filepath, metric, verbose)
             if not result:
                 if verbose:
-                    print(f"  No data in {filepath}")
+                    print(f"  No lat data in {filepath}")
                 continue
 
+            series_mode = mode
+            if mode == run_tag:
+                stem = re.sub(r'[_-]?\d+$', '', os.path.splitext(fname)[0])
+                if stem:
+                    series_mode = stem
+
             data.append({
-                'series': mode,
-                'mode': mode,
+                'series': series_mode,
+                'mode': series_mode,
                 'bytes': result['bytes'],
                 'lat_val': result['lat_val'],
                 'run': run_tag,
                 'dev': result['dev'],
                 'log': filepath,
             })
+
+    if not data:
+        print(f"  [{run_tag}] scanned {n_logs} log file(s), parsed 0  "
+              f"(server_results={has_server} client_results={has_client})")
+    elif verbose:
+        print(f"  [{run_tag}] scanned {n_logs} log file(s), parsed {len(data)}")
     return pd.DataFrame(data)
 
 
@@ -513,26 +558,30 @@ def collect_runs(runs_dir, parsed_ids, result_type, metric, verbose):
         run_dir = resolve_run_dir(runs_dir, tag)
         if not os.path.isdir(run_dir):
             missing.append(run_dir)
+            print(f"Error: not a directory: {run_dir}")
             continue
         print(f"run: {run_dir}")
         df = collect_data(
             run_dir, result_type, metric, run_tag=tag, verbose=verbose
         )
+        if df.empty and result_type == 'server':
+            print(f"  [{tag}] retry client_results")
+            df = collect_data(
+                run_dir, 'client', metric, run_tag=tag, verbose=verbose
+            )
         if df.empty:
             empty.append(tag)
+            print(f"WARNING: 没有解析到 lat 数据: {tag}。加 -v 看扫了哪些文件。")
             continue
         frames.append(df)
         tags.append(tag)
 
-    if missing:
-        for path in missing:
-            print(f"Error: not a directory: {path}")
-    if empty:
-        for tag in empty:
-            print(f"ERROR: 没有解析到 lat 数据: {tag}。加 -v 看路径。")
-    if missing or empty or not frames:
-        if not missing and not empty:
-            print("ERROR: 没有解析到 lat 数据。加 -v 看路径。")
+    if not frames:
+        print("ERROR: 所有 run 都没有解析到 lat 数据。")
+        if missing:
+            print("  缺目录:", missing)
+        if empty:
+            print("  有目录但无 lat:", empty)
         sys.exit(1)
 
     return tags, pd.concat(frames, ignore_index=True)
@@ -553,7 +602,8 @@ def main():
                         help=f'runs 根目录 (default: {default_runs_dir})')
     parser.add_argument('-o', '--output', default='plots/one_run_lat',
                         help='output dir (default: plots/one_run_lat)')
-    parser.add_argument('-t', '--type', choices=['server', 'client'], default='server')
+    parser.add_argument('-t', '--type', choices=['server', 'client'], default='server',
+                        help='优先读 server_results；没有数据会自动再试 client_results')
     parser.add_argument(
         '-m', '--metric',
         choices=['avg', 'min', 'max', 'median', '99', '99.9', '99.99', '99.999'],
