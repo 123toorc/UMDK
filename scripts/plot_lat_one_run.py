@@ -11,7 +11,8 @@
 - 目录有啥 mode 就画啥（不跳过 Local PCIe）
 - 默认叠加参考线:
     本地PCIe（gdr 新测）
-    cuMemcpy_H2D
+    cuMemcpy_H2D (PCIe 3.0)
+    cuMemcpy_H2D (PCIe 4.0)
     gdr_copy_to_mapping
   若目录已有同名则不再重复加
 - 自动探测中文字体（扫 /usr/share/fonts 与脚本旁 fonts/）
@@ -45,7 +46,8 @@ LAT_METRIC_MAP = {
 }
 
 LOCAL_PCIE_MODE_NAME = '本地PCIe'
-CUMEMCPY_H2D_MODE_NAME = 'cuMemcpy_H2D'
+CUMEMCPY_H2D_P3_MODE_NAME = 'cuMemcpy_H2D (PCIe 3.0)'
+CUMEMCPY_H2D_P4_MODE_NAME = 'cuMemcpy_H2D (PCIe 4.0)'
 GDR_COPY_MODE_NAME = 'gdr_copy_to_mapping'
 
 # gdr_copy_to_mapping Avg.Time(us) — 新测数据
@@ -63,19 +65,34 @@ LOCAL_PCIE_LAT_US = {
     1048576: 96.3194,
 }
 
-# CUDA H2D copy-engine（DMA）Avg.Time(us)
-CUMEMCPY_H2D_LAT_US = {
-    1024: 5.1972,
-    2048: 5.2644,
-    4096: 5.4100,
-    8192: 5.6338,
-    16384: 6.3651,
-    32768: 6.8152,
-    65536: 8.0244,
-    131072: 10.5327,
-    262144: 15.7381,
-    524288: 26.2257,
-    1048576: 46.8124,
+# CUDA H2D copy-engine（DMA）Avg.Time(us) — PCIe 3.0 x16
+CUMEMCPY_H2D_P3_LAT_US = {
+    1024: 8.5275,
+    2048: 8.8864,
+    4096: 9.3994,
+    8192: 10.5880,
+    16384: 12.8550,
+    32768: 12.0922,
+    65536: 14.6832,
+    131072: 19.7686,
+    262144: 29.9281,
+    524288: 50.5577,
+    1048576: 92.3722,
+}
+
+# CUDA H2D copy-engine（DMA）Avg.Time(us) — PCIe 4.0 x16
+CUMEMCPY_H2D_P4_LAT_US = {
+    1024: 5.2110,
+    2048: 5.3149,
+    4096: 5.4537,
+    8192: 5.7098,
+    16384: 6.3855,
+    32768: 6.8132,
+    65536: 7.9857,
+    131072: 10.4875,
+    262144: 15.7413,
+    524288: 26.2334,
+    1048576: 46.8114,
 }
 
 # gdr_copy_to_mapping Avg.Time(us) — 另一组测量
@@ -95,7 +112,8 @@ GDR_COPY_LAT_US = {
 
 REF_SERIES = (
     (LOCAL_PCIE_MODE_NAME, LOCAL_PCIE_LAT_US),
-    (CUMEMCPY_H2D_MODE_NAME, CUMEMCPY_H2D_LAT_US),
+    (CUMEMCPY_H2D_P3_MODE_NAME, CUMEMCPY_H2D_P3_LAT_US),
+    (CUMEMCPY_H2D_P4_MODE_NAME, CUMEMCPY_H2D_P4_LAT_US),
     (GDR_COPY_MODE_NAME, GDR_COPY_LAT_US),
 )
 REF_MODE_NAMES = tuple(name for name, _ in REF_SERIES)
@@ -104,7 +122,10 @@ REF_STYLE = {
     LOCAL_PCIE_MODE_NAME: dict(
         color='#2a9d8f', marker='+', linestyle='-.', linewidth=2.5, markersize=9,
     ),
-    CUMEMCPY_H2D_MODE_NAME: dict(
+    CUMEMCPY_H2D_P3_MODE_NAME: dict(
+        color='#f4a261', marker='x', linestyle='--', linewidth=2.5, markersize=8,
+    ),
+    CUMEMCPY_H2D_P4_MODE_NAME: dict(
         color='#e76f51', marker='x', linestyle='--', linewidth=2.5, markersize=8,
     ),
     GDR_COPY_MODE_NAME: dict(
