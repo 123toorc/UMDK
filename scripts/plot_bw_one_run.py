@@ -2,17 +2,18 @@
 # -*- coding: utf-8 -*-
 
 """
-画单个 runs/run_* 下各 mode 的 BW 曲线
+画单个或多个 runs/run_* 下各 mode 的 BW 曲线（可叠加比较）
 
 纵轴单位: GB/s（log 中 BW average[MB/sec] / 1024）
-Local PCIe: 固定 16 GB/s 水平参考线
-输出: run_025.png / run_025.csv
+默认绘制 PCIe 3.0 (16 GB/s) 和 PCIe 4.0 (32 GB/s) 理论带宽参考线（可用 --no-ref 关闭）
+输出: run_xxx.png / combined.png 及对应 CSV
 自动探测中文字体，避免图例中文乱码；Droid Sans Fallback 缺 ASCII，不当首选。
+图例固定在左上角。
 
 用法:
   ./plot_bw_one_run.py 025
-  ./plot_bw_one_run.py 25 -o plots/one_run --clean
-  ./plot_bw_one_run.py 25 --no-ref
+  ./plot_bw_one_run.py 025 026 027 -o plots/compare
+  ./plot_bw_one_run.py 25 26 --no-ref --clean
 """
 
 import os
@@ -20,14 +21,18 @@ import re
 import sys
 import shutil
 import argparse
+import itertools
 import pandas as pd
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from matplotlib import font_manager
 
-LOCAL_PCIE_MODE_NAME = 'PCIe理论带宽'
-LOCAL_PCIE_BW_GBPS = 16.0
+# PCIe 理论带宽常量
+PCIE30_NAME = 'PCIe 3.0 x16 理论带宽'
+PCIE30_BW = 16.0
+PCIE40_NAME = 'PCIe 4.0 x16 理论带宽'
+PCIE40_BW = 32.0
 
 DEV_FLAG_RE = re.compile(r'(?:-d|--dev)\s+(\S+)')
 DEV_BANNER_RE = re.compile(r'Device name\s*:\s*(\S+)', re.IGNORECASE)
@@ -111,12 +116,9 @@ def setup_chinese_font():
     """
     扫描 /usr/share/fonts 等目录，把 CJK ttf/ttc 注册进 matplotlib，
     不依赖 family 名必须等于 'Noto Sans CJK SC'。
-
-    首选：同时含中文 + ASCII 的字体（文泉驿 / Noto）
-    否则：DejaVu Sans（1K）+ Droid Sans Fallback（中文回退）
     """
-    complete = []   # (name, path) 中英都有
-    cjk_only = []   # (name, path) 仅中文（如 Droid Sans Fallback）
+    complete = []
+    cjk_only = []
 
     for path in _iter_system_font_files():
         if not _looks_cjk_path(path):
@@ -134,7 +136,6 @@ def setup_chinese_font():
             cjk_only.append((name, path))
 
     latin = _latin_from_ttflist()
-    # 文泉驿 / Noto 排前面，Droid 不当首选
     complete.sort(key=lambda x: (0 if 'wenquanyi' in x[0].lower()
                                  or 'noto' in x[0].lower()
                                  or 'micro hei' in x[0].lower()
@@ -163,16 +164,11 @@ def setup_chinese_font():
         return chosen
 
     extra = stack[1] if len(stack) > 1 else 'none'
-    print(
-        f"matplotlib font: {latin} + {extra}  "
-        f"(未找到含 ASCII 的中文字体，用回退链)"
-    )
+    print(f"matplotlib font: {latin} + {extra}")
     if not cjk_only:
         print(
-            "WARNING: 系统里没有中文字体文件。\n"
-            "  yum 走代理失败时不要死磕仓库，把 wqy-microhei.ttc 放到脚本旁 fonts/ 即可。\n"
-            "  或: sudo yum install -y wqy-microhei-fonts --setopt=proxy=\n"
-            "  然后: rm -rf ~/.cache/matplotlib"
+            "WARNING: 系统里没有中文字体文件。"
+            "把 wqy-microhei.ttc 放到脚本旁 fonts/ 即可。"
         )
     return stack[0]
 
@@ -299,7 +295,7 @@ def collect_data(run_dir, result_type='server', run_tag=None, verbose=False):
                 continue
 
             data.append({
-                'series': mode,  # 目录 mode 名原样使用，不带 J=N
+                'series': mode,
                 'mode': mode,
                 'bytes': result['bytes'],
                 'bw_avg': result['bw_avg'],
@@ -314,59 +310,88 @@ def print_data(df):
     if df.empty:
         print("No data to print.")
         return
-    print("\n===== BW by Mode (GB/s) =====")
-    for series in sorted(df['series'].unique()):
-        sub = df[df['series'] == series].sort_values('bytes')
-        labels = [human_readable_size(b) for b in sub['bytes'].tolist()]
-        print(f"\nMode: {series}  (run={sub['run'].iloc[0]})")
-        print(f"  bytes: {sub['bytes'].tolist()}  (labels: {labels})")
-        print(f"  BW avg (GB/s): {[round(v, 4) for v in sub['bw_avg'].tolist()]}")
+    print("\n===== BW by Run and Mode (GB/s) =====")
+    for run in sorted(df['run'].unique()):
+        sub_run = df[df['run'] == run]
+        print(f"\nRun: {run}")
+        for mode in sorted(sub_run['series'].unique()):
+            sub = sub_run[sub_run['series'] == mode].sort_values('bytes')
+            labels = [human_readable_size(b) for b in sub['bytes'].tolist()]
+            print(f"  Mode: {mode}")
+            print(f"    bytes: {sub['bytes'].tolist()}  (labels: {labels})")
+            print(f"    BW avg (GB/s): {[round(v, 4) for v in sub['bw_avg'].tolist()]}")
     print()
 
 
-def plot_combined(df, outfile, title=None, show_ref=True, local_pcie_gbps=LOCAL_PCIE_BW_GBPS):
+def plot_combined(df, outfile, title=None, show_ref=True):
     if df.empty:
         print("No data to plot.")
         return
 
-    series_list = sorted(df['series'].unique())
+    runs = sorted(df['run'].unique())
+    modes = sorted(df['series'].unique())
+
+    cmap = plt.cm.tab10
+    if len(runs) > 10:
+        cmap = plt.cm.tab20
+    colors = [cmap(i % cmap.N) for i in range(len(runs))]
+    color_map = {run: colors[i] for i, run in enumerate(runs)}
+
+    linestyles = ['-', '--', '-.', ':']
+    markers = ['o', 's', '^', 'D', 'v', 'p', '*', 'h']
+    style_cycle = itertools.cycle([(ls, mk) for ls in linestyles for mk in markers])
+    style_map = {mode: next(style_cycle) for mode in modes}
 
     plt.figure(figsize=(12, 7))
-    markers = ['o', 's', '^', 'D', 'v', 'p', '*', 'h']
-    colors = plt.cm.tab10.colors
+    multi_run = len(runs) > 1
 
-    all_bytes = sorted(df['bytes'].unique())
-    xtick_labels = [human_readable_size(b) for b in all_bytes]
-
-    for i, series in enumerate(series_list):
-        sub = df[df['series'] == series].sort_values('bytes')
-        plt.plot(
-            sub['bytes'].values,
-            sub['bw_avg'].values,
-            marker=markers[i % len(markers)],
-            linestyle='-',
-            linewidth=2,
-            markersize=8,
-            label=series,
-            color=colors[i % len(colors)],
-        )
+    for run in runs:
+        for mode in modes:
+            sub = df[(df['run'] == run) & (df['series'] == mode)].sort_values('bytes')
+            if sub.empty:
+                continue
+            linestyle, marker = style_map[mode]
+            label = mode if not multi_run else f"{mode} ({run})"
+            plt.plot(
+                sub['bytes'].values,
+                sub['bw_avg'].values,
+                marker=marker,
+                linestyle=linestyle,
+                linewidth=2,
+                markersize=8,
+                label=label,
+                color=color_map[run],
+            )
 
     if show_ref:
         plt.axhline(
-            y=local_pcie_gbps,
-            color='#2a9d8f',
-            linestyle='-.',
-            linewidth=2.5,
-            label=f'{LOCAL_PCIE_MODE_NAME} ({local_pcie_gbps:g} GB/s)',
+            y=PCIE30_BW,
+            color='blue',
+            linestyle='--',
+            linewidth=2,
+            label=f'{PCIE30_NAME} ({PCIE30_BW} GB/s)',
+            zorder=5,
+        )
+        plt.axhline(
+            y=PCIE40_BW,
+            color='red',
+            linestyle='--',
+            linewidth=2,
+            label=f'{PCIE40_NAME} ({PCIE40_BW} GB/s)',
             zorder=5,
         )
 
     plt.xlabel('Message Size')
     plt.ylabel('BW average (GB/s)')
-    plt.title(title or 'BW by Mode (+ Local PCIe)')
+    plt.title(title or 'BW by Mode (+ PCIe theoretical limits)')
     plt.grid(True, linestyle='--', alpha=0.6)
-    plt.legend(title='Mode')
+    plt.legend(
+        title='Mode (Run)' if multi_run else 'Mode',
+        loc='upper left',
+    )
     plt.xscale('log')
+    all_bytes = sorted(df['bytes'].unique())
+    xtick_labels = [human_readable_size(b) for b in all_bytes]
     if all_bytes:
         plt.xticks(all_bytes, xtick_labels, rotation=45)
     plt.ylim(bottom=0)
@@ -383,9 +408,9 @@ def main():
     default_runs_dir = os.path.join(script_dir, 'runs')
 
     parser = argparse.ArgumentParser(
-        description='Plot BW modes of one run (GB/s; no J=N suffix)'
+        description='Plot BW modes of one or more runs (GB/s; no J=N suffix)'
     )
-    parser.add_argument('run_id', help='run id, e.g. 025 or 25')
+    parser.add_argument('run_ids', nargs='+', help='run ids, e.g. 025 or 025 026 027')
     parser.add_argument('--runs-dir', default=default_runs_dir,
                         help=f'runs 根目录 (default: {default_runs_dir})')
     parser.add_argument('-o', '--output', default='plots/one_run',
@@ -395,31 +420,35 @@ def main():
     parser.add_argument('--print-only', action='store_true')
     parser.add_argument('--clean', action='store_true')
     parser.add_argument('--no-ref', action='store_true',
-                        help='不叠加 Local PCIe 参考线')
-    parser.add_argument('--ref-gbps', type=float, default=LOCAL_PCIE_BW_GBPS,
-                        help=f'Local PCIe 参考带宽 GB/s (default: {LOCAL_PCIE_BW_GBPS})')
+                        help='不叠加 PCIe 3.0/4.0 理论带宽参考线')
     parser.add_argument('--title', default=None)
     args = parser.parse_args()
 
     setup_chinese_font()
 
-    _, tag = parse_run_id(args.run_id)
-    run_dir = resolve_run_dir(args.runs_dir, tag)
+    tags = []
+    for rid in args.run_ids:
+        _, tag = parse_run_id(rid)
+        tags.append(tag)
 
-    if not os.path.isdir(run_dir):
-        print(f"Error: not a directory: {run_dir}")
+    all_dfs = []
+    for tag in tags:
+        run_dir = resolve_run_dir(args.runs_dir, tag)
+        if not os.path.isdir(run_dir):
+            print(f"Warning: directory not found: {run_dir}, skipping")
+            continue
+        print(f"Processing: {run_dir}")
+        df = collect_data(run_dir, args.type, run_tag=tag, verbose=args.verbose)
+        if not df.empty:
+            all_dfs.append(df)
+        else:
+            print(f"Warning: no data parsed from {run_dir}")
+
+    if not all_dfs:
+        print("ERROR: No data collected from any run. Check paths with -v.")
         sys.exit(1)
 
-    print(f"run: {run_dir}")
-
-    df = collect_data(run_dir, args.type, run_tag=tag, verbose=args.verbose)
-    if df.empty:
-        print("ERROR: 没有解析到 BW。加 -v 看路径。")
-        sys.exit(1)
-
-    modes = sorted(set(df['mode'].tolist()))
-    devs = sorted(set(d for d in df['dev'].tolist() if d))
-    print(f"[{tag}] modes={modes} devs={devs}")
+    df = pd.concat(all_dfs, ignore_index=True)
 
     print_data(df)
 
@@ -432,18 +461,23 @@ def main():
         shutil.rmtree(out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
-    outfile = os.path.join(out_dir, f"{tag}.png")
-    title = args.title or f"BW Modes: {tag}"
+    if len(tags) == 1:
+        outfile = os.path.join(out_dir, f"{tags[0]}.png")
+        csv_path = os.path.join(out_dir, f"{tags[0]}.csv")
+        title = args.title or f"BW Modes: {tags[0]}"
+    else:
+        outfile = os.path.join(out_dir, "combined.png")
+        csv_path = os.path.join(out_dir, "combined.csv")
+        title = args.title or f"BW Modes: {', '.join(tags)}"
+
     plot_combined(
         df,
         outfile,
         title=title,
         show_ref=not args.no_ref,
-        local_pcie_gbps=args.ref_gbps,
     )
 
-    csv_path = os.path.join(out_dir, f"{tag}.csv")
-    df.sort_values(['mode', 'bytes']).to_csv(csv_path, index=False)
+    df.sort_values(['run', 'mode', 'bytes']).to_csv(csv_path, index=False)
     print(f"Saved: {csv_path}")
 
 
