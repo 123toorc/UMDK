@@ -463,11 +463,12 @@ int main(int argc, char **argv)
 
     std::printf("#\n"
                 "# Read: MiB/s uses 1024^2 (urma_perftest units).\n"
-                "#   d2d ~100s GB/s, no 26→17 step  => not HBM.\n"
-                "#   d2h/h2d 128K@256K high, 128K@1M ~17G  => WS window, URMA-independent.\n"
-                "#   d2h/h2d all ~25G                    => URMA/UMMU, not GPU CE/BAR.\n"
-                "#   random << walk on large ws          => TLB/window thrash.\n"
-                "#   random ~= hammer on large ws        => window is the mapped range,\n"
-                "#                                          not the access pattern.\n");
+                "# D2D is two cudaMalloc buffers on THIS GPU (HBM→HBM), not a 2nd card.\n"
+                "#   d2d no 26→17 step, large chunk faster  => not HBM / not a WS window.\n"
+                "#   d2h/h2d 128K@256K slower than 128K@1M => not a 256K WS window.\n"
+                "#   d2h/h2d 512K faster than 128K         => CE amortize (opposite of URMA).\n"
+                "#   random ~= hammer                      => access pattern is not the limit.\n"
+                "# If URMA small~26G / large~17G but CE is the opposite shape, the cliff\n"
+                "# is NIC+nvidia_p2p+UMMU, not the GPU copy engine.\n");
     return 0;
 }
