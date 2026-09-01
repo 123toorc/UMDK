@@ -5,15 +5,14 @@
 画一个或多个 runs/run_* 下各 mode 的延迟曲线（可叠到同一张图）
 
 - 输入一个或多个 run 编号 000-999（如 025、001 002），自动映射到 runs/run_025
-- 多个 run 时图例为 "mode (run_xxx)"，输出命名: run_001_002_avg.png
+- 图例/线条名为 mode 目录名（例如 H2H），不加 (run_001) 后缀
+- 输出命名: run_025_avg.png 或 run_001_002_avg.png
 - 点上不标注数值
 - 线性坐标；横坐标按 size 点位等距（标签仍为 1K/2K/...）
 - 目录有啥 mode 就画啥（不跳过 Local PCIe）
 - 默认叠加参考线:
-    本地PCIe（gdr 新测）
-    cuMemcpy_H2D (PCIe 3.0)
-    cuMemcpy_H2D (PCIe 4.0)
-    gdr_copy_to_mapping
+    PCIe 3.0
+    PCIe 4.0
   若任一目录已有同名则不再重复加
 - 自动探测中文字体（扫 /usr/share/fonts 与脚本旁 fonts/）
 
@@ -46,25 +45,8 @@ LAT_METRIC_MAP = {
     '99.999': 10,
 }
 
-LOCAL_PCIE_MODE_NAME = '本地PCIe'
-CUMEMCPY_H2D_P3_MODE_NAME = 'cuMemcpy_H2D (PCIe 3.0)'
-CUMEMCPY_H2D_P4_MODE_NAME = 'cuMemcpy_H2D (PCIe 4.0)'
-GDR_COPY_MODE_NAME = 'gdr_copy_to_mapping'
-
-# gdr_copy_to_mapping Avg.Time(us) — 新测数据
-LOCAL_PCIE_LAT_US = {
-    1024: 0.2698,
-    2048: 0.2990,
-    4096: 0.4693,
-    8192: 0.7547,
-    16384: 1.5029,
-    32768: 3.0080,
-    65536: 6.0161,
-    131072: 12.0388,
-    262144: 24.0800,
-    524288: 48.1567,
-    1048576: 96.3194,
-}
+CUMEMCPY_H2D_P3_MODE_NAME = 'PCIe 3.0'
+CUMEMCPY_H2D_P4_MODE_NAME = 'PCIe 4.0'
 
 # CUDA H2D copy-engine（DMA）Avg.Time(us) — PCIe 3.0 x16
 CUMEMCPY_H2D_P3_LAT_US = {
@@ -96,41 +78,19 @@ CUMEMCPY_H2D_P4_LAT_US = {
     1048576: 46.8114,
 }
 
-# gdr_copy_to_mapping Avg.Time(us) — 另一组测量
-GDR_COPY_LAT_US = {
-    1024: 0.4849,
-    2048: 0.7856,
-    4096: 1.3997,
-    8192: 2.6859,
-    16384: 5.1473,
-    32768: 10.0733,
-    65536: 20.2908,
-    131072: 41.6185,
-    262144: 83.2670,
-    524288: 166.2269,
-    1048576: 333.0814,
-}
 
 REF_SERIES = (
-    (LOCAL_PCIE_MODE_NAME, LOCAL_PCIE_LAT_US),
     (CUMEMCPY_H2D_P3_MODE_NAME, CUMEMCPY_H2D_P3_LAT_US),
     (CUMEMCPY_H2D_P4_MODE_NAME, CUMEMCPY_H2D_P4_LAT_US),
-    (GDR_COPY_MODE_NAME, GDR_COPY_LAT_US),
 )
 REF_MODE_NAMES = tuple(name for name, _ in REF_SERIES)
 
 REF_STYLE = {
-    LOCAL_PCIE_MODE_NAME: dict(
-        color='#2a9d8f', marker='+', linestyle='-.', linewidth=2.5, markersize=9,
-    ),
     CUMEMCPY_H2D_P3_MODE_NAME: dict(
         color='#f4a261', marker='x', linestyle='--', linewidth=2.5, markersize=8,
     ),
     CUMEMCPY_H2D_P4_MODE_NAME: dict(
         color='#e76f51', marker='x', linestyle='--', linewidth=2.5, markersize=8,
-    ),
-    GDR_COPY_MODE_NAME: dict(
-        color='#264653', marker='P', linestyle=':', linewidth=2.5, markersize=8,
     ),
 }
 
@@ -298,18 +258,11 @@ def unique_parsed_ids(parsed_ids):
     return out
 
 
-def assign_series_names(df, multi_run):
+def assign_series_names(df):
     if df.empty:
         return df
     df = df.copy()
-    if multi_run:
-        is_ref = df['run'] == 'ref'
-        df.loc[~is_ref, 'series'] = (
-            df.loc[~is_ref, 'mode'].astype(str) + ' (' + df.loc[~is_ref, 'run'].astype(str) + ')'
-        )
-        df.loc[is_ref, 'series'] = df.loc[is_ref, 'mode']
-    else:
-        df['series'] = df['mode']
+    df['series'] = df['mode']
     return df
 
 
@@ -437,29 +390,33 @@ def collect_data(run_dir, result_type='server', metric='avg', run_tag=None, verb
     return pd.DataFrame(data)
 
 
+def _plot_groups(df):
+    """Yield (legend_name, sub_df). Measured lines stay split by run; legend is mode only."""
+    measured = df[df['run'] != 'ref']
+    if not measured.empty:
+        keys = measured[['mode', 'run']].drop_duplicates()
+        keys = keys.sort_values(['mode', 'run'], kind='mergesort')
+        for _, row in keys.iterrows():
+            sub = measured[(measured['mode'] == row['mode']) & (measured['run'] == row['run'])]
+            yield str(row['mode']), sub
+    present = set(df['mode'].unique())
+    for ref in REF_MODE_NAMES:
+        if ref in present:
+            yield ref, df[df['mode'] == ref]
+
+
 def print_data(df):
     if df.empty:
         print("No data to print.")
         return
     print("\n===== Latency by Mode =====")
-    for series in _series_plot_order(df):
-        sub = df[df['series'] == series].sort_values('bytes')
+    for name, sub in _plot_groups(df):
+        sub = sub.sort_values('bytes')
         labels = [human_readable_size(b) for b in sub['bytes'].tolist()]
-        print(f"\nMode: {series}  (run={sub['run'].iloc[0]})")
+        print(f"\nMode: {name}")
         print(f"  bytes: {sub['bytes'].tolist()}  (labels: {labels})")
         print(f"  Latency (us): {sub['lat_val'].tolist()}")
     print()
-
-
-def _series_plot_order(df):
-    measured = df[df['run'] != 'ref'][['series', 'mode', 'run']].drop_duplicates()
-    measured = measured.sort_values(['mode', 'run'], kind='mergesort')
-    series_list = measured['series'].tolist()
-    present = set(df['series'].unique())
-    for ref in REF_MODE_NAMES:
-        if ref in present:
-            series_list.append(ref)
-    return series_list
 
 
 def plot_combined(df, outfile, metric='avg', title=None):
@@ -467,9 +424,8 @@ def plot_combined(df, outfile, metric='avg', title=None):
         print("No data to plot.")
         return
 
-    series_list = _series_plot_order(df)
-
-    n_series = len(series_list)
+    groups = list(_plot_groups(df))
+    n_series = len(groups)
     fig_h = 7 if n_series <= 10 else min(11, 7 + 0.25 * (n_series - 10))
     plt.figure(figsize=(12, fig_h))
     markers = ['o', 's', '^', 'D', 'v', 'p', '*', 'h']
@@ -481,18 +437,18 @@ def plot_combined(df, outfile, metric='avg', title=None):
     xtick_labels = [human_readable_size(b) for b in all_bytes]
 
     color_i = 0
-    for series in series_list:
-        sub = df[df['series'] == series].sort_values('bytes')
+    for name, sub in groups:
+        sub = sub.sort_values('bytes')
         x = [size_to_x[b] for b in sub['bytes'].values]
         y = sub['lat_val'].values
 
-        if series in REF_STYLE:
-            style = dict(REF_STYLE[series])
+        if name in REF_STYLE:
+            style = dict(REF_STYLE[name])
             is_ref = (sub['run'] == 'ref').all()
             if not is_ref:
                 style['linestyle'] = '-'
                 style['marker'] = style.get('marker', 's')
-            plt.plot(x, y, label=series, zorder=5, **style)
+            plt.plot(x, y, label=name, zorder=5, **style)
         else:
             plt.plot(
                 x, y,
@@ -500,7 +456,7 @@ def plot_combined(df, outfile, metric='avg', title=None):
                 linestyle='-',
                 linewidth=2,
                 markersize=8,
-                label=series,
+                label=name,
                 color=colors[color_i % len(colors)],
             )
             color_i += 1
@@ -582,7 +538,7 @@ def main():
     parser.add_argument('--print-only', action='store_true')
     parser.add_argument('--clean', action='store_true')
     parser.add_argument('--no-ref', action='store_true',
-                        help='不叠加参考线（本地PCIe / cuMemcpy_H2D PCIe3/4 / gdr）')
+                        help='不叠加参考线（PCIe 3.0 / PCIe 4.0）')
     parser.add_argument('--title', default=None)
     args = parser.parse_args()
 
@@ -594,7 +550,6 @@ def main():
     tags, df = collect_runs(
         args.runs_dir, args.run_id, args.type, args.metric, args.verbose
     )
-    multi_run = len(tags) > 1
 
     if not args.no_ref:
         existing = set(df['mode'].tolist())
@@ -605,7 +560,7 @@ def main():
         if extra:
             df = pd.concat([df] + extra, ignore_index=True)
 
-    df = assign_series_names(df, multi_run)
+    df = assign_series_names(df)
 
     modes = sorted(set(df['mode'].tolist()))
     devs = sorted(set(d for d in df['dev'].tolist() if d))
