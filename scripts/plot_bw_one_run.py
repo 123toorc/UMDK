@@ -7,8 +7,8 @@
 纵轴单位: GB/s（log 中 BW average[MB/sec] / 1024）
 默认绘制 PCIe 3.0 (16 GB/s) 和 PCIe 4.0 (32 GB/s) 理论带宽参考线（可用 --no-ref 关闭）
 输出: run_xxx.png / combined.png 及对应 CSV
-自动探测中文字体，避免图例中文乱码；Droid Sans Fallback 缺 ASCII，不当首选。
-图例固定在绘图区上方左侧，避免挡住顶部的 PCIe 4.0 参考线。
+自动探测中文字体，避免图例中文乱码
+图例放在坐标轴上方左侧，避免挡住顶部的 PCIe 4.0 红线
 
 用法:
   ./plot_bw_one_run.py 025
@@ -37,140 +37,36 @@ PCIE40_BW = 32.0
 DEV_FLAG_RE = re.compile(r'(?:-d|--dev)\s+(\S+)')
 DEV_BANNER_RE = re.compile(r'Device name\s*:\s*(\S+)', re.IGNORECASE)
 
-# 文件名关键字：系统里实际 family name 经常和「Noto Sans CJK SC」对不上
-_CJK_FILE_KEYS = (
-    'wqy', 'microhei', 'zenhei', 'noto', 'cjk', 'sourcehan', 'source-han',
-    'simhei', 'simsun', 'uming', 'ukai', 'droid', 'fallback', 'firefly',
-    'arphic', 'wenquanyi',
-)
-_FONT_ROOTS = (
-    '/usr/share/fonts',
-    '/usr/local/share/fonts',
-    os.path.expanduser('~/.fonts'),
-    os.path.expanduser('~/.local/share/fonts'),
-)
-_FONT_EXTS = ('.ttf', '.ttc', '.otf', '.otc')
-_FONTS_LATIN = (
-    'DejaVu Sans',
-    'Liberation Sans',
-    'FreeSans',
-    'Nimbus Sans',
-)
-
-
-def _font_search_roots():
-    """脚本旁 fonts/ 优先，yum 装不上时把 ttc 丢进这里即可。"""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    return (
-        os.path.join(script_dir, 'fonts'),
-        os.path.join(os.getcwd(), 'fonts'),
-    ) + _FONT_ROOTS
-
-
-def _iter_system_font_files():
-    for root in _font_search_roots():
-        if not os.path.isdir(root):
-            continue
-        for dirpath, _, files in os.walk(root):
-            for fn in files:
-                if fn.lower().endswith(_FONT_EXTS):
-                    yield os.path.join(dirpath, fn)
-
-
-def _looks_cjk_path(path):
-    low = path.lower()
-    return any(k in low for k in _CJK_FILE_KEYS)
-
-
-def _probe_font_file(path):
-    """返回 (family_name, has_latin, has_cjk) ；失败则 None。"""
-    try:
-        ft = font_manager.get_font(path)
-        name = ft.family_name
-        has_latin = (
-            ft.get_char_index(ord('1')) != 0
-            and ft.get_char_index(ord('K')) != 0
-        )
-        has_cjk = ft.get_char_index(ord('中')) != 0
-        return name, has_latin, has_cjk
-    except Exception:
-        return None
-
-
-def _register_font_file(path):
-    try:
-        font_manager.fontManager.addfont(path)
-    except Exception:
-        pass
-
-
-def _latin_from_ttflist():
-    names = {f.name for f in font_manager.fontManager.ttflist}
-    for n in _FONTS_LATIN:
-        if n in names:
-            return n
-    return 'DejaVu Sans'
-
 
 def setup_chinese_font():
-    """
-    扫描 /usr/share/fonts 等目录，把 CJK ttf/ttc 注册进 matplotlib，
-    不依赖 family 名必须等于 'Noto Sans CJK SC'。
-    """
-    complete = []
-    cjk_only = []
+    """优先选用系统里可用的中文字体，避免图例乱码。"""
+    candidates = [
+        'Noto Sans CJK SC',
+        'Noto Sans CJK JP',
+        'Source Han Sans SC',
+        'WenQuanYi Micro Hei',
+        'WenQuanYi Zen Hei',
+        'SimHei',
+        'Microsoft YaHei',
+        'PingFang SC',
+        'Arial Unicode MS',
+        'Droid Sans Fallback',
+    ]
+    available = {f.name for f in font_manager.fontManager.ttflist}
+    for name in candidates:
+        if name in available:
+            plt.rcParams['font.sans-serif'] = [name] + list(
+                plt.rcParams.get('font.sans-serif', [])
+            )
+            plt.rcParams['axes.unicode_minus'] = False
+            print(f"matplotlib font: {name}")
+            return name
 
-    for path in _iter_system_font_files():
-        if not _looks_cjk_path(path):
-            continue
-        probed = _probe_font_file(path)
-        if not probed:
-            continue
-        name, has_latin, has_cjk = probed
-        if not has_cjk:
-            continue
-        _register_font_file(path)
-        if has_latin:
-            complete.append((name, path))
-        else:
-            cjk_only.append((name, path))
-
-    latin = _latin_from_ttflist()
-    complete.sort(key=lambda x: (0 if 'wenquanyi' in x[0].lower()
-                                 or 'noto' in x[0].lower()
-                                 or 'micro hei' in x[0].lower()
-                                 else 1, x[0].lower()))
-
-    stack = []
-    chosen = None
-    if complete:
-        chosen = complete[0][0]
-        stack.append(chosen)
-    if latin not in stack:
-        stack.append(latin)
-    if cjk_only:
-        droid_name = cjk_only[0][0]
-        if droid_name not in stack:
-            stack.append(droid_name)
-
-    plt.rcParams['font.family'] = 'sans-serif'
-    plt.rcParams['font.sans-serif'] = stack
-    plt.rcParams['axes.unicode_minus'] = False
-
-    n_cjk = len(complete) + len(cjk_only)
-    print(f"matplotlib CJK files registered: {n_cjk}")
-    if chosen:
-        print(f"matplotlib font: {chosen}  (fallback: {', '.join(stack[1:])})")
-        return chosen
-
-    extra = stack[1] if len(stack) > 1 else 'none'
-    print(f"matplotlib font: {latin} + {extra}")
-    if not cjk_only:
-        print(
-            "WARNING: 系统里没有中文字体文件。"
-            "把 wqy-microhei.ttc 放到脚本旁 fonts/ 即可。"
-        )
-    return stack[0]
+    print(
+        "WARNING: 未找到中文字体，图例中文可能乱码。"
+        "可安装: yum install -y wqy-microhei-fonts  或  apt install -y fonts-noto-cjk"
+    )
+    return None
 
 
 def human_readable_size(bytes_val):
@@ -331,12 +227,14 @@ def plot_combined(df, outfile, title=None, show_ref=True):
     runs = sorted(df['run'].unique())
     modes = sorted(df['series'].unique())
 
+    # 颜色循环（按 run）
     cmap = plt.cm.tab10
     if len(runs) > 10:
         cmap = plt.cm.tab20
     colors = [cmap(i % cmap.N) for i in range(len(runs))]
     color_map = {run: colors[i] for i, run in enumerate(runs)}
 
+    # 线型 + 标记组合（按 mode）
     linestyles = ['-', '--', '-.', ':']
     markers = ['o', 's', '^', 'D', 'v', 'p', '*', 'h']
     style_cycle = itertools.cycle([(ls, mk) for ls in linestyles for mk in markers])
@@ -364,6 +262,7 @@ def plot_combined(df, outfile, title=None, show_ref=True):
             )
 
     if show_ref:
+        # PCIe 3.0 参考线 (16 GB/s)
         plt.axhline(
             y=PCIE30_BW,
             color='blue',
@@ -372,6 +271,7 @@ def plot_combined(df, outfile, title=None, show_ref=True):
             label=f'{PCIE30_NAME} ({PCIE30_BW} GB/s)',
             zorder=5,
         )
+        # PCIe 4.0 参考线 (32 GB/s)
         plt.axhline(
             y=PCIE40_BW,
             color='red',
@@ -394,7 +294,7 @@ def plot_combined(df, outfile, title=None, show_ref=True):
         y_top = max(y_top, PCIE40_BW)
     plt.ylim(bottom=0, top=y_top * 1.05 if y_top > 0 else 1)
 
-    # 标题 + 图例都放在坐标轴上方，避免挡住顶部的 PCIe 4.0 红线
+    # 标题和图例都放在坐标轴上方，避免挡住顶部的 PCIe 4.0 红线
     ax = plt.gca()
     fig = plt.gcf()
     handles, labels = ax.get_legend_handles_labels()
@@ -440,11 +340,13 @@ def main():
 
     setup_chinese_font()
 
+    # 解析所有 run_id
     tags = []
     for rid in args.run_ids:
         _, tag = parse_run_id(rid)
         tags.append(tag)
 
+    # 收集每个 run 的数据
     all_dfs = []
     for tag in tags:
         run_dir = resolve_run_dir(args.runs_dir, tag)
@@ -464,17 +366,20 @@ def main():
 
     df = pd.concat(all_dfs, ignore_index=True)
 
+    # 打印数据摘要
     print_data(df)
 
     if args.print_only:
         return
 
+    # 准备输出目录
     out_dir = args.output
     if args.clean and os.path.isdir(out_dir):
         print(f"Removing old: {out_dir}")
         shutil.rmtree(out_dir)
     os.makedirs(out_dir, exist_ok=True)
 
+    # 输出文件名和标题
     if len(tags) == 1:
         outfile = os.path.join(out_dir, f"{tags[0]}.png")
         csv_path = os.path.join(out_dir, f"{tags[0]}.csv")
@@ -484,6 +389,7 @@ def main():
         csv_path = os.path.join(out_dir, "combined.csv")
         title = args.title or f"BW Modes: {', '.join(tags)}"
 
+    # 绘图
     plot_combined(
         df,
         outfile,
@@ -491,6 +397,7 @@ def main():
         show_ref=not args.no_ref,
     )
 
+    # 保存 CSV
     df.sort_values(['run', 'mode', 'bytes']).to_csv(csv_path, index=False)
     print(f"Saved: {csv_path}")
 
