@@ -135,37 +135,47 @@ echo
 echo "--- [5/7] 补齐 NEEDED .so（来自本 build；libummu 若只在系统上则冻结一份）---"
 copy_needed_from_build_or_freeze() {
 	local obj="$1"
-	local name src real
+	local name src real cand
+	echo "  scan NEEDED: $obj"
 	while read -r name; do
 		[ -n "$name" ] || continue
 		is_system_skip "$name" && continue
 		[ -e "$LIB_DIR/$name" ] && continue
 		[ -e "$PROV_DIR/$name" ] && continue
-		src=$(first_match "$BUILD_DIR" -name "$name")
-		if [ -n "$src" ]; then
-			echo "  copy from build: $src"
-			cp -a "$src" "$LIB_DIR/"
+		# libummu 不在 UMDK 仓库里编，跳过整树 find（慢，而且找不到）。
+		if [[ "$name" != libummu.so* ]]; then
+			src=$(first_match "$BUILD_DIR" -name "$name")
+			if [ -n "$src" ]; then
+				echo "  copy from build: $src"
+				cp -a "$src" "$LIB_DIR/"
+				continue
+			fi
 			continue
 		fi
-		# libummu 不在 UMDK 仓库里编，但 liburma-udma.so 链它。
-		# 拷进隔离目录，避免和以后系统升级搅在一起；不是 UMDK 产物。
-		if [[ "$name" == libummu.so* ]]; then
-			src=$(ldconfig_path_for "$name")
-			if [ -z "$src" ] || [ ! -e "$src" ]; then
-				src=$(first_match /usr/lib64 /usr/lib /usr/local/lib /usr/local/lib64 -name "$name")
-			fi
-			if [ -n "$src" ] && [ -e "$src" ]; then
-				# 解引用后再拷：系统上 libummu.so.1 经常是指向 /usr/lib64 的绝对 symlink。
-				real=$(readlink -f "$src" 2>/dev/null || true)
-				[ -n "$real" ] && [ -e "$real" ] || real=$src
-				echo "  freeze libummu (kernel userspace, not UMDK): $real"
-				cp -a "$real" "$LIB_DIR/$(basename "$real")"
-				if [ "$(basename "$real")" != "$name" ]; then
-					ln -sfn "$(basename "$real")" "$LIB_DIR/$name"
+		# liburma-udma.so 链 libummu。冻结真实文件 + 相对 soname，
+		# 不要留下指向 /usr/lib64 的绝对 symlink。
+		src=$(ldconfig_path_for "$name")
+		if [ -z "$src" ] || [ ! -e "$src" ]; then
+			for cand in \
+				"/usr/lib64/$name" "/usr/lib/$name" \
+				"/usr/local/lib64/$name" "/usr/local/lib/$name"
+			do
+				if [ -e "$cand" ]; then
+					src=$cand
+					break
 				fi
-			else
-				echo "  警告: $obj 需要 $name，BUILD 和系统都没找到" >&2
+			done
+		fi
+		if [ -n "$src" ] && [ -e "$src" ]; then
+			real=$(readlink -f "$src" 2>/dev/null || true)
+			[ -n "$real" ] && [ -e "$real" ] || real=$src
+			echo "  freeze libummu (kernel userspace, not UMDK): $real"
+			cp -a "$real" "$LIB_DIR/$(basename "$real")"
+			if [ "$(basename "$real")" != "$name" ]; then
+				ln -sfn "$(basename "$real")" "$LIB_DIR/$name"
 			fi
+		else
+			echo "  警告: $obj 需要 $name，BUILD 和系统都没找到" >&2
 		fi
 	done < <(needed_names "$obj")
 }
@@ -175,6 +185,7 @@ for obj in "$LIB_DIR"/liburma.so* "$LIB_DIR"/liburma_common.so* "$PROV_DIR"/libu
 	[ -L "$obj" ] && continue
 	copy_needed_from_build_or_freeze "$obj"
 done
+echo "  step 5 done"
 
 # ---------- 6. libgdrapi（优先我们编的 /usr/local，不优先 /usr/lib64）----------
 echo
