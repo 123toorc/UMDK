@@ -8,7 +8,7 @@
 默认绘制 PCIe 3.0 (16 GB/s) 和 PCIe 4.0 (32 GB/s) 理论带宽参考线（可用 --no-ref 关闭）
 输出: run_xxx.png / combined.png 及对应 CSV
 自动探测中文字体，避免图例中文乱码；Droid Sans Fallback 缺 ASCII，不当首选。
-图例固定在左上角。
+图例固定在绘图区上方左侧，避免挡住顶部的 PCIe 4.0 参考线。
 
 用法:
   ./plot_bw_one_run.py 025
@@ -342,7 +342,7 @@ def plot_combined(df, outfile, title=None, show_ref=True):
     style_cycle = itertools.cycle([(ls, mk) for ls in linestyles for mk in markers])
     style_map = {mode: next(style_cycle) for mode in modes}
 
-    plt.figure(figsize=(12, 7))
+    plt.figure(figsize=(12, 8))
     multi_run = len(runs) > 1
 
     for run in runs:
@@ -383,19 +383,33 @@ def plot_combined(df, outfile, title=None, show_ref=True):
 
     plt.xlabel('Message Size')
     plt.ylabel('BW average (GB/s)')
-    plt.title(title or 'BW by Mode (+ PCIe theoretical limits)')
     plt.grid(True, linestyle='--', alpha=0.6)
-    plt.legend(
-        title='Mode (Run)' if multi_run else 'Mode',
-        loc='upper left',
-    )
     plt.xscale('log')
     all_bytes = sorted(df['bytes'].unique())
     xtick_labels = [human_readable_size(b) for b in all_bytes]
     if all_bytes:
         plt.xticks(all_bytes, xtick_labels, rotation=45)
-    plt.ylim(bottom=0)
-    plt.tight_layout()
+    y_top = float(df['bw_avg'].max())
+    if show_ref:
+        y_top = max(y_top, PCIE40_BW)
+    plt.ylim(bottom=0, top=y_top * 1.05 if y_top > 0 else 1)
+
+    # 标题 + 图例都放在坐标轴上方，避免挡住顶部的 PCIe 4.0 红线
+    ax = plt.gca()
+    fig = plt.gcf()
+    handles, labels = ax.get_legend_handles_labels()
+    fig.suptitle(title or 'BW by Mode (+ PCIe theoretical limits)', y=0.98)
+    fig.legend(
+        handles,
+        labels,
+        title='Mode (Run)' if multi_run else 'Mode',
+        loc='upper left',
+        bbox_to_anchor=(0.08, 0.94),
+        bbox_transform=fig.transFigure,
+        frameon=True,
+        ncol=2 if len(handles) > 5 else 1,
+    )
+    fig.subplots_adjust(top=0.72, bottom=0.12, left=0.08, right=0.98)
 
     os.makedirs(os.path.dirname(outfile) or '.', exist_ok=True)
     plt.savefig(outfile, dpi=300)
