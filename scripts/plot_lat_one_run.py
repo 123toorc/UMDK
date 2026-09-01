@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 
 """
-画单个 runs/run_* 下各 mode 的延迟曲线
+画一个或多个 runs/run_* 下各 mode 的延迟曲线（可叠到同一张图）
 
-- 输入 run 编号 000-999（如 025），自动映射到 runs/run_025
-- 输出命名: run_025_avg.png
+- 输入一个或多个 run 编号 000-999（如 025、001 002），自动映射到 runs/run_025
+- 多个 run 时图例为 "mode (run_xxx)"，输出命名: run_001_002_avg.png
 - 点上不标注数值
 - 线性坐标；横坐标按 size 点位等距（标签仍为 1K/2K/...）
 - 目录有啥 mode 就画啥（不跳过 Local PCIe）
@@ -14,11 +14,12 @@
     cuMemcpy_H2D (PCIe 3.0)
     cuMemcpy_H2D (PCIe 4.0)
     gdr_copy_to_mapping
-  若目录已有同名则不再重复加
+  若任一目录已有同名则不再重复加
 - 自动探测中文字体（扫 /usr/share/fonts 与脚本旁 fonts/）
 
 用法:
   ./plot_lat_one_run.py 025
+  ./plot_lat_one_run.py 001 002
   ./plot_lat_one_run.py 25 -m avg -o plots/one_run_lat --clean
   ./plot_lat_one_run.py 25 --no-ref
 """
@@ -280,6 +281,38 @@ def resolve_run_dir(runs_dir, run_tag):
     return os.path.normpath(os.path.join(runs_dir, run_tag))
 
 
+def combined_run_stem(tags):
+    """['run_001', 'run_002'] -> 'run_001_002'"""
+    return 'run_' + '_'.join(t.split('_', 1)[1] for t in tags)
+
+
+def unique_parsed_ids(parsed_ids):
+    tags = []
+    out = []
+    for item in parsed_ids:
+        tag = item[1]
+        if tag in tags:
+            continue
+        tags.append(tag)
+        out.append(item)
+    return out
+
+
+def assign_series_names(df, multi_run):
+    if df.empty:
+        return df
+    df = df.copy()
+    if multi_run:
+        is_ref = df['run'] == 'ref'
+        df.loc[~is_ref, 'series'] = (
+            df.loc[~is_ref, 'mode'].astype(str) + ' (' + df.loc[~is_ref, 'run'].astype(str) + ')'
+        )
+        df.loc[is_ref, 'series'] = df.loc[is_ref, 'mode']
+    else:
+        df['series'] = df['mode']
+    return df
+
+
 def ref_lat_dataframe(name, lat_map):
     return pd.DataFrame([
         {
@@ -409,7 +442,7 @@ def print_data(df):
         print("No data to print.")
         return
     print("\n===== Latency by Mode =====")
-    for series in sorted(df['series'].unique()):
+    for series in _series_plot_order(df):
         sub = df[df['series'] == series].sort_values('bytes')
         labels = [human_readable_size(b) for b in sub['bytes'].tolist()]
         print(f"\nMode: {series}  (run={sub['run'].iloc[0]})")
@@ -418,17 +451,27 @@ def print_data(df):
     print()
 
 
+def _series_plot_order(df):
+    measured = df[df['run'] != 'ref'][['series', 'mode', 'run']].drop_duplicates()
+    measured = measured.sort_values(['mode', 'run'], kind='mergesort')
+    series_list = measured['series'].tolist()
+    present = set(df['series'].unique())
+    for ref in REF_MODE_NAMES:
+        if ref in present:
+            series_list.append(ref)
+    return series_list
+
+
 def plot_combined(df, outfile, metric='avg', title=None):
     if df.empty:
         print("No data to plot.")
         return
 
-    series_list = [s for s in sorted(df['series'].unique()) if s not in REF_MODE_NAMES]
-    for ref in REF_MODE_NAMES:
-        if ref in df['series'].unique():
-            series_list.append(ref)
+    series_list = _series_plot_order(df)
 
-    plt.figure(figsize=(12, 7))
+    n_series = len(series_list)
+    fig_h = 7 if n_series <= 10 else min(11, 7 + 0.25 * (n_series - 10))
+    plt.figure(figsize=(12, fig_h))
     markers = ['o', 's', '^', 'D', 'v', 'p', '*', 'h']
     colors = plt.cm.tab10.colors
 
@@ -466,7 +509,8 @@ def plot_combined(df, outfile, metric='avg', title=None):
     plt.ylabel(f'Latency {metric.upper()} (us)')
     plt.title(title or f'Latency ({metric}) by Mode')
     plt.grid(True, linestyle='--', alpha=0.6)
-    plt.legend(title='Mode')
+    legend_ncol = 1 if n_series <= 8 else 2
+    plt.legend(title='Mode', ncol=legend_ncol, fontsize=8 if n_series > 8 else 10)
     plt.xticks(xtick_pos, xtick_labels, rotation=45)
     plt.xlim(-0.3, len(all_bytes) - 0.7)
     plt.ylim(bottom=0)
@@ -478,14 +522,51 @@ def plot_combined(df, outfile, metric='avg', title=None):
     print(f"Saved: {outfile}")
 
 
+def collect_runs(runs_dir, parsed_ids, result_type, metric, verbose):
+    frames = []
+    tags = []
+    missing = []
+    empty = []
+    for _, tag in unique_parsed_ids(parsed_ids):
+        run_dir = resolve_run_dir(runs_dir, tag)
+        if not os.path.isdir(run_dir):
+            missing.append(run_dir)
+            continue
+        print(f"run: {run_dir}")
+        df = collect_data(
+            run_dir, result_type, metric, run_tag=tag, verbose=verbose
+        )
+        if df.empty:
+            empty.append(tag)
+            continue
+        frames.append(df)
+        tags.append(tag)
+
+    if missing:
+        for path in missing:
+            print(f"Error: not a directory: {path}")
+    if empty:
+        for tag in empty:
+            print(f"ERROR: 没有解析到 lat 数据: {tag}。加 -v 看路径。")
+    if missing or empty or not frames:
+        if not missing and not empty:
+            print("ERROR: 没有解析到 lat 数据。加 -v 看路径。")
+        sys.exit(1)
+
+    return tags, pd.concat(frames, ignore_index=True)
+
+
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     default_runs_dir = os.path.join(script_dir, 'runs')
 
     parser = argparse.ArgumentParser(
-        description='Plot latency modes of one run (no J=N suffix)'
+        description='Plot latency modes of one or more runs on one figure'
     )
-    parser.add_argument('run_id', help='run id, e.g. 025 or 25')
+    parser.add_argument(
+        'run_id', nargs='+', type=parse_run_id,
+        help='one or more run ids, e.g. 025  or  001 002',
+    )
     parser.add_argument('--runs-dir', default=default_runs_dir,
                         help=f'runs 根目录 (default: {default_runs_dir})')
     parser.add_argument('-o', '--output', default='plots/one_run_lat',
@@ -501,32 +582,22 @@ def main():
     parser.add_argument('--print-only', action='store_true')
     parser.add_argument('--clean', action='store_true')
     parser.add_argument('--no-ref', action='store_true',
-                        help='不叠加参考线（本地PCIe / cuMemcpy_H2D / gdr_copy_to_mapping）')
+                        help='不叠加参考线（本地PCIe / cuMemcpy_H2D PCIe3/4 / gdr）')
     parser.add_argument('--title', default=None)
     args = parser.parse_args()
 
     setup_chinese_font()
 
-    _, tag = parse_run_id(args.run_id)
-    run_dir = resolve_run_dir(args.runs_dir, tag)
-
-    if not os.path.isdir(run_dir):
-        print(f"Error: not a directory: {run_dir}")
-        sys.exit(1)
-
-    print(f"run: {run_dir}")
     print(f"metric: {args.metric}")
     print("scale: linear, x evenly spaced by size index")
 
-    df = collect_data(
-        run_dir, args.type, args.metric, run_tag=tag, verbose=args.verbose
+    tags, df = collect_runs(
+        args.runs_dir, args.run_id, args.type, args.metric, args.verbose
     )
-    if df.empty:
-        print("ERROR: 没有解析到 lat 数据。加 -v 看路径。")
-        sys.exit(1)
+    multi_run = len(tags) > 1
 
     if not args.no_ref:
-        existing = set(df['series'].tolist())
+        existing = set(df['mode'].tolist())
         extra = []
         for name, lat_map in REF_SERIES:
             if name not in existing:
@@ -534,9 +605,11 @@ def main():
         if extra:
             df = pd.concat([df] + extra, ignore_index=True)
 
+    df = assign_series_names(df, multi_run)
+
     modes = sorted(set(df['mode'].tolist()))
     devs = sorted(set(d for d in df['dev'].tolist() if d))
-    print(f"[{tag}] modes={modes} devs={devs}")
+    print(f"[{'+'.join(tags)}] modes={modes} devs={devs}")
 
     print_data(df)
 
@@ -550,12 +623,13 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     metric = args.metric
-    outfile = os.path.join(out_dir, f"{tag}_{metric}.png")
-    title = args.title or f"Latency ({metric}) Modes: {tag}"
+    stem = combined_run_stem(tags)
+    outfile = os.path.join(out_dir, f"{stem}_{metric}.png")
+    title = args.title or f"Latency ({metric}) Modes: {' + '.join(tags)}"
     plot_combined(df, outfile, metric=metric, title=title)
 
-    csv_path = os.path.join(out_dir, f"{tag}_{metric}.csv")
-    df.sort_values(['mode', 'bytes']).to_csv(csv_path, index=False)
+    csv_path = os.path.join(out_dir, f"{stem}_{metric}.csv")
+    df.sort_values(['run', 'mode', 'bytes']).to_csv(csv_path, index=False)
     print(f"Saved: {csv_path}")
 
 
