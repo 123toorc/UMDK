@@ -53,8 +53,17 @@ _FONTS_LATIN = (
 )
 
 
+def _font_search_roots():
+    """脚本旁 fonts/ 优先，yum 装不上时把 ttc 丢进这里即可。"""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    return (
+        os.path.join(script_dir, 'fonts'),
+        os.path.join(os.getcwd(), 'fonts'),
+    ) + _FONT_ROOTS
+
+
 def _iter_system_font_files():
-    for root in _FONT_ROOTS:
+    for root in _font_search_roots():
         if not os.path.isdir(root):
             continue
         for dirpath, _, files in os.walk(root):
@@ -161,8 +170,8 @@ def setup_chinese_font():
     if not cjk_only:
         print(
             "WARNING: 系统里没有中文字体文件。\n"
-            "  RHEL/CentOS:  sudo yum install -y wqy-microhei-fonts && fc-cache -fv\n"
-            "  Debian/Ubuntu: sudo apt install -y fonts-wqy-microhei fonts-noto-cjk && fc-cache -fv\n"
+            "  yum 走代理失败时不要死磕仓库，把 wqy-microhei.ttc 放到脚本旁 fonts/ 即可。\n"
+            "  或: sudo yum install -y wqy-microhei-fonts --setopt=proxy=\n"
             "  然后: rm -rf ~/.cache/matplotlib"
         )
     return stack[0]
