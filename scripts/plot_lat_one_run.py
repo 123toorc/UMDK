@@ -8,6 +8,9 @@
 - 图例/线条名为 mode 目录名（例如 H2H），不加 (run_001) 后缀
 - 输出命名: run_025_avg.png 或 run_001_002_avg.png
 - 点上不标注数值
+- 识别两种 lat 日志:
+    迭代: bytes iters t_min t_max t_median t_avg t_stdev 99% ...
+    时长(-D): bytes iters t_avg pps  （仅 t_avg，对应 -m avg）
 - 线性坐标；横坐标按 size 点位等距（标签仍为 1K/2K/...）
 - 目录有啥 mode 就画啥（不跳过 Local PCIe）
 - 默认叠加参考线:
@@ -314,10 +317,33 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
         if not stripped or not stripped[0].isdigit():
             continue
         parts = stripped.split()
-        if len(parts) < 11:
+        if len(parts) < 4:
             continue
         try:
             bytes_val = int(parts[0])
+        except ValueError:
+            continue
+
+        # -D 时长模式: bytes  iterations  t_avg[us]  pps
+        if len(parts) == 4:
+            if metric != 'avg':
+                if verbose:
+                    print(f"  [WARN] duration log only has t_avg, skip metric={metric}: {filepath}")
+                return None
+            try:
+                lat_val = float(parts[2])
+            except ValueError:
+                continue
+            return {
+                'bytes': bytes_val,
+                'lat_val': lat_val,
+                'dev': dev,
+            }
+
+        # 迭代模式: bytes iters t_min t_max t_median t_avg t_stdev 99 99.9 99.99 99.999
+        if len(parts) < 11:
+            continue
+        try:
             if idx >= len(parts):
                 if verbose:
                     print(f"  [WARN] metric index {idx} out of range in {filepath}")
