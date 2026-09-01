@@ -126,6 +126,14 @@ int main(int argc, char **argv)
              PERFTEST_GPU_ALLOC_MEMALIGN);
 
     /*
+     * BAR map is opt-in for LAT; BW must be able to leave it off.
+     */
+    perftest_gpu_set_need_bar_map(0);
+    EXPECT(perftest_gpu_need_bar_map() == 0, "need_bar_map off");
+    perftest_gpu_set_need_bar_map(1);
+    EXPECT(perftest_gpu_need_bar_map() == 1, "need_bar_map on (LAT default)");
+
+    /*
      * 字符串解析 sanity check.
      */
     {

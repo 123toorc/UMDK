@@ -81,8 +81,25 @@ static void unmap_gpu_bar(perftest_gpu_buffer_t *buf)
     buf->bar_mh = 0;
 }
 
+static int g_need_bar_map = 1;
+
+void perftest_gpu_set_need_bar_map(int need)
+{
+    g_need_bar_map = need ? 1 : 0;
+    GA_LOG("need_bar_map=%d (1=LAT flag poll, 0=BW CQE-only)", g_need_bar_map);
+}
+
+int perftest_gpu_need_bar_map(void)
+{
+    return g_need_bar_map;
+}
+
 static int setup_cpu_flag_access(perftest_gpu_buffer_t *out)
 {
+    if (!g_need_bar_map) {
+        GA_LOG("skip GDR BAR map: BW times on CQE, not GPU last-byte");
+        return 0;
+    }
     if (try_map_gpu_bar(out) == 0) {
         return 0;
     }

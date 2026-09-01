@@ -824,11 +824,13 @@ static int register_mem(perftest_context_t *ctx, perftest_config_t *cfg)
         }
 
         perftest_gpu_set_mode((perftest_gpu_mode_t)cfg->gpu_mode);
+        perftest_gpu_set_need_bar_map(perftest_cmd_needs_gpu_bar_map(cfg->cmd));
 
         fprintf(stderr,
-            "%s: GPU variant cmd=%d gpu-mode=%s -> perftest_gpu_alloc_buffer\n",
+            "%s: GPU variant cmd=%d gpu-mode=%s bar_map=%s -> perftest_gpu_alloc_buffer\n",
             __func__, (int)cfg->cmd,
-            perftest_gpu_mode_name((perftest_gpu_mode_t)cfg->gpu_mode));
+            perftest_gpu_mode_name((perftest_gpu_mode_t)cfg->gpu_mode),
+            perftest_gpu_need_bar_map() ? "lat-flag" : "off");
     }
 
     for (i = 0; i < cfg->jettys; i++) {

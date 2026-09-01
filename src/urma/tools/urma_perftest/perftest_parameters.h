@@ -160,6 +160,13 @@ static inline int perftest_cmd_is_gpu(perftest_cmd_type_t c)
            c == PERFTEST_READ_BW_GPU || c == PERFTEST_WRITE_BW_GPU;
 }
 
+/* write_lat/read_lat poll GPU last-byte via GDR BAR (or 1B D2H).
+ * write_bw/read_bw time on CQE only — do not gdr_pin the data buffer. */
+static inline int perftest_cmd_needs_gpu_bar_map(perftest_cmd_type_t c)
+{
+    return c == PERFTEST_READ_LAT_GPU || c == PERFTEST_WRITE_LAT_GPU;
+}
+
 typedef enum perftest_jetty_mode {
     PERFTEST_JETTY_SIMPLEX,                  /* simplex mode for jfs/jfr */
     PERFTEST_JETTY_DUPLEX                    /* duplex mode only for jetty */

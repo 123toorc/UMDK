@@ -57,6 +57,11 @@ void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf);
 
 void                perftest_gpu_set_mode(perftest_gpu_mode_t m);
 perftest_gpu_mode_t perftest_gpu_get_mode(void);
+
+/* GDR BAR map is for LAT last-byte poll only. BW must leave this off:
+ * gdr_pin + nvidia_p2p_get_pages on the same GPU VA can hang or cap BW. */
+void perftest_gpu_set_need_bar_map(int need);
+int  perftest_gpu_need_bar_map(void);
 const char         *perftest_gpu_mode_name(perftest_gpu_mode_t m);
 int                 perftest_gpu_mode_from_string(const char *s,
                                                   perftest_gpu_mode_t *out);

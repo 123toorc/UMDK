@@ -3,8 +3,11 @@
  * Copyright (c) Huawei Technologies Co., Ltd. 2024-2026. All rights reserved.
  *
  * GDRCopy (libgdrapi) thin loader: dlopen at runtime, no build-time link
- * against libgdrapi. Used so peermem/GDR write_lat can CPU-poll GPU BAR
- * last-byte flags without cuMemcpyDtoH in the hot path.
+ * against libgdrapi. Used so peermem/GDR write_lat/read_lat can CPU-poll
+ * GPU BAR last-byte flags without cuMemcpyDtoH in the hot path.
+ * write_bw/read_bw must not call this: they complete on CQE, and
+ * gdr_pin_buffer on the same VA that urma_register_seg later hands to
+ * nvidia_p2p_get_pages() can hang or disturb P2P bandwidth.
  *
  * Runtime needs: gdrdrv.ko (or dmabuf mmap backend) + libgdrapi.so,
  * Tesla/Quadro GPU with GPUDirect RDMA. Disable with PERFTEST_DISABLE_GDRCOPY=1.
