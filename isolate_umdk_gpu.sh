@@ -6,8 +6,12 @@
 #
 # 原理: liburma.so 用 dladdr() 反推自己所在目录 + "/urma" 作为 provider
 # 搜索路径（urma_main.c urma_open_drivers()）。把我们编的
-# liburma.so + liburma_common.so + liburma-udma.so 放进同一棵树，
-# 再用 LD_LIBRARY_PATH / RUNPATH 指过去。
+# liburma.so + liburma_common.so + liburma-udma.so + liburma_ubagg.so
+# 放进同一棵树，再用 LD_LIBRARY_PATH / RUNPATH 指过去。
+#
+# bonding_dev_* 必须靠 liburma_ubagg.so。urma_open_drivers() 只扫
+# dirname(liburma.so)/urma/，不扫 LD_LIBRARY_PATH。所以 ubagg 一定要
+# 落在 $ISOLATE_DIR/lib/urma/，只改 run.sh 的 LD_LIBRARY_PATH 不够。
 #
 # 用法:
 #   ./isolate_umdk_gpu.sh [BUILD_DIR] [ISOLATE_DIR]
@@ -71,15 +75,34 @@ if [ ${#LIBURMA_COMMON[@]} -eq 0 ]; then
 fi
 copy_matches "$LIB_DIR" "${LIBURMA_COMMON[@]}"
 
-# ---------- 3. liburma-*.so* provider（含版本化 soname）----------
+# ---------- 3. provider：liburma-udma.so（连字符）+ liburma_ubagg.so（下划线）----------
 echo
-echo "--- [3/7] liburma-*.so* (provider) ---"
-mapfile -t PROVIDERS < <(find "$BUILD_DIR" \( -name "liburma-*.so" -o -name "liburma-*.so.*" \) 2>/dev/null)
+echo "--- [3/7] urma providers (udma + ubagg) ---"
+# udma 输出名是 liburma-udma.so；ubagg 输出名是 liburma_ubagg.so。
+# 旧 glob 只有 liburma-*.so，会漏掉 bonding provider。
+mapfile -t PROVIDERS < <(find "$BUILD_DIR" \( \
+	-name "liburma-*.so" -o -name "liburma-*.so.*" -o \
+	-name "liburma_ubagg.so" -o -name "liburma_ubagg.so.*" \
+\) 2>/dev/null)
 if [ ${#PROVIDERS[@]} -eq 0 ]; then
-	echo "ERROR: 没找到任何 liburma-*.so provider" >&2
+	echo "ERROR: 没找到任何 liburma-*.so / liburma_ubagg.so provider" >&2
 	exit 1
 fi
 copy_matches "$PROV_DIR" "${PROVIDERS[@]}"
+
+# 本 build 没编 ubagg 时，从系统 /usr/lib64/urma 冻一份，否则 isolate
+# 进程认不出 bonding_dev_*（Failed to get device by name）。
+if ! compgen -G "$PROV_DIR/liburma_ubagg.so*" >/dev/null; then
+	echo "  本 build 没有 liburma_ubagg.so，尝试从系统 /usr/lib64/urma 冻结" >&2
+	mapfile -t UBAGG_SYS < <(find /usr/lib64/urma /usr/lib/urma /lib64/urma \
+		-name "liburma_ubagg.so*" 2>/dev/null || true)
+	if [ ${#UBAGG_SYS[@]} -gt 0 ]; then
+		copy_matches "$PROV_DIR" "${UBAGG_SYS[@]}"
+		echo "  警告: ubagg 来自系统库，和 isolate 里的 liburma.so 可能 ABI 不一致。" >&2
+	else
+		echo "  警告: 找不到 liburma_ubagg.so。-d bonding_dev_* 会在用户态直接失败。" >&2
+	fi
+fi
 
 # ---------- 4. 测试程序 ----------
 echo
@@ -152,7 +175,8 @@ copy_needed_from_build_or_freeze() {
 	done < <(needed_names "$obj")
 }
 
-for obj in "$LIB_DIR"/liburma.so* "$LIB_DIR"/liburma_common.so* "$PROV_DIR"/liburma-*.so* "$BIN_DIR"/*; do
+for obj in "$LIB_DIR"/liburma.so* "$LIB_DIR"/liburma_common.so* \
+	"$PROV_DIR"/liburma-*.so* "$PROV_DIR"/liburma_ubagg.so* "$BIN_DIR"/*; do
 	[ -e "$obj" ] || continue
 	[ -L "$obj" ] && continue
 	copy_needed_from_build_or_freeze "$obj"
@@ -213,7 +237,8 @@ echo "  copy: $HOOK_SRC/libgdr_geforce_hook.so -> $HOOK_SO"
 if command -v patchelf >/dev/null 2>&1; then
 	echo
 	echo "--- patchelf RUNPATH ---"
-	for obj in "$LIB_DIR"/liburma*.so* "$LIB_DIR"/libgdrapi.so* "$LIB_DIR"/libummu.so* "$PROV_DIR"/liburma-*.so*; do
+	for obj in "$LIB_DIR"/liburma*.so* "$LIB_DIR"/libgdrapi.so* "$LIB_DIR"/libummu.so* \
+		"$PROV_DIR"/liburma-*.so* "$PROV_DIR"/liburma_ubagg.so*; do
 		[ -e "$obj" ] || continue
 		[ -L "$obj" ] && continue
 		patchelf --remove-rpath "$obj" 2>/dev/null || true
@@ -248,6 +273,11 @@ cat > "$ISOLATE_DIR/run.sh" <<EOF
 # 只用隔离目录里编出来的 liburma / liburma_common / provider / (可选) libgdrapi。
 # 不要把系统 /usr/lib64 的 UMDK 拼进 LD_LIBRARY_PATH 前面。
 # GeForce GDR hook 只加在这次 exec 上。关掉: UMDK_GDR_HOOK=0 $ISOLATE_DIR/run.sh ...
+#
+# bonding: liburma.so 用 dladdr() 找 dirname(自己) + "/urma"，再 dlopen
+# 那里的 liburma*.so。LD_LIBRARY_PATH 解的是依赖，不是 provider 搜索路径。
+# liburma_ubagg.so 必须在 $PROV_DIR/ ，否则 -d bonding_dev_* 直接
+# "Failed to get device by name"。
 set -euo pipefail
 export LD_LIBRARY_PATH="$LIB_DIR:$PROV_DIR"
 if [ -n "$GDR_IN_ISOLATE" ]; then
@@ -261,9 +291,16 @@ if [ "\${UMDK_RUN_QUIET:-0}" != "1" ]; then
 	echo "[run.sh] LD_LIBRARY_PATH=\$LD_LIBRARY_PATH" >&2
 	echo "[run.sh] LD_PRELOAD=\${LD_PRELOAD:-}" >&2
 	echo "[run.sh] PERFTEST_GDRCOPY_LIB=\${PERFTEST_GDRCOPY_LIB:-}" >&2
+	echo "[run.sh] providers in $PROV_DIR:" >&2
+	ls -1 "$PROV_DIR"/liburma*.so* 2>/dev/null | sed 's/^/[run.sh]   /' >&2 || \\
+		echo "[run.sh]   (空: $PROV_DIR)" >&2
+	if ! ls "$PROV_DIR"/liburma_ubagg.so* >/dev/null 2>&1; then
+		echo "[run.sh] 警告: 没有 liburma_ubagg.so，-d bonding_dev_* 会失败。" >&2
+	fi
 	TARGET_BIN="\$1"
 	if command -v ldd >/dev/null 2>&1 && [ -f "\$TARGET_BIN" ]; then
 		echo "[run.sh] ldd \$TARGET_BIN (urma/gdr/ummu):" >&2
+		# ldd 自己会 exec 目标，清掉 LD_PRELOAD 以免 hook 进 ldd / 刷屏
 		LD_PRELOAD= ldd "\$TARGET_BIN" 2>/dev/null | grep -Ei 'liburma|libgdrapi|libummu' >&2 || true
 	fi
 fi
@@ -306,6 +343,13 @@ for bin in "$BIN_DIR"/*; do
 		VERIFY_FAIL=1
 	fi
 done
+if ! compgen -G "$PROV_DIR/liburma-*.so*" >/dev/null; then
+	echo "ERROR: $PROV_DIR 里没有 liburma-udma.so，物理口 udmac* 会找不到。" >&2
+	VERIFY_FAIL=1
+fi
+if ! compgen -G "$PROV_DIR/liburma_ubagg.so*" >/dev/null; then
+	echo "警告: $PROV_DIR 里没有 liburma_ubagg.so，-d bonding_dev_* 会 Failed to get device by name。" >&2
+fi
 if [ "$VERIFY_FAIL" -ne 0 ]; then
 	exit 1
 fi
@@ -314,6 +358,7 @@ echo
 echo "=== 完成 ==="
 echo "跑测试（系统 /usr/lib64 的 liburma* 不会进这个进程）："
 echo "  $ISOLATE_DIR/run.sh $BIN_DIR/urma_perftest write_lat_gpu --gpu-mode=peermem -d udmac0d1e2 ..."
+echo "  $ISOLATE_DIR/run.sh $BIN_DIR/urma_perftest write_lat_gpu --gpu-mode=peermem -d bonding_dev_0 ..."
 echo
 echo "成功时应看到:"
 echo "  liburma.so.0 => $LIB_DIR/liburma.so.0"
