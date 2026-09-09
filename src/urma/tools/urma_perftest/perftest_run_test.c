@@ -52,6 +52,210 @@
 /* write_lat last-byte flag: BAR map when available, else 1B D2H/H2D fallback. */
 #define PERFTEST_GPU_ZERO_POLL_LOG_EVERY 1000000u
 
+/*
+ * --lat_breakdown
+ *
+ * The write_lat loop period equals one full RTT, i.e. twice the latency the
+ * test reports (print_lat_report divides by rtt_factor 2). These segments cut
+ * that period at every point the CPU can observe. Anything the host cannot see
+ * directly -- doorbell to wire, remote turnaround, RXDMA, poll detection --
+ * necessarily accumulates in LAT_SEG_WAIT, so that bucket is the hardware path
+ * plus the peer's own software time, and is narrowed by subtracting the peer's
+ * (symmetric) segments.
+ */
+typedef enum {
+    LAT_SEG_WAIT = 0,      /* poll the inbound last-byte flag */
+    LAT_SEG_STAGE_IN,      /* --gpu-mode=proxy: H2D of the received payload */
+    LAT_SEG_STAGE_OUT,     /* --gpu-mode=proxy: D2H of the payload to send */
+    LAT_SEG_FLAG,          /* store the outbound last-byte flag */
+    LAT_SEG_POST,          /* WR build + doorbell */
+    LAT_SEG_CQE,           /* wait for the local send completion */
+    LAT_SEG_NUM
+} lat_seg_t;
+
+static const char * const g_lat_seg_name[LAT_SEG_NUM] = {
+    "wait_inbound", "stage_in_h2d", "stage_out_d2h", "store_flag", "post", "cqe_wait"
+};
+
+/* Log-linear histogram: 16 sub-buckets per octave, ~6% resolution. */
+#define LAT_HIST_SUB_BITS 4u
+#define LAT_HIST_SUB (1u << LAT_HIST_SUB_BITS)
+#define LAT_HIST_BUCKETS (64u * LAT_HIST_SUB)
+
+typedef struct {
+    uint64_t cnt;
+    uint64_t sum;
+    uint64_t min;
+    uint64_t max;
+    uint64_t hist[LAT_HIST_BUCKETS];
+} lat_seg_stat_t;
+
+static lat_seg_stat_t *g_lat_seg;   /* [jettys][LAT_SEG_NUM] */
+static bool g_lat_bd_on;
+static uint64_t g_lat_timer_cost;   /* floor cost of one get_cycles() pair */
+
+static uint32_t lat_hist_idx(uint64_t v)
+{
+    uint32_t msb;
+
+    if (v < LAT_HIST_SUB) {
+        return (uint32_t)v;
+    }
+    msb = 63u - (uint32_t)__builtin_clzll(v);
+    return ((msb - LAT_HIST_SUB_BITS + 1u) << LAT_HIST_SUB_BITS) +
+           (uint32_t)((v >> (msb - LAT_HIST_SUB_BITS)) & (LAT_HIST_SUB - 1u));
+}
+
+static uint64_t lat_hist_low(uint32_t idx)
+{
+    uint32_t msb;
+    uint32_t sub;
+
+    if (idx < LAT_HIST_SUB) {
+        return idx;
+    }
+    msb = idx / LAT_HIST_SUB + LAT_HIST_SUB_BITS - 1u;
+    sub = idx % LAT_HIST_SUB;
+    return (uint64_t)(LAT_HIST_SUB + sub) << (msb - LAT_HIST_SUB_BITS);
+}
+
+static inline uint64_t lat_bd_now(void)
+{
+    return g_lat_bd_on ? get_cycles() : 0;
+}
+
+/* Close one segment and open the next; returns the shared boundary stamp. */
+static inline uint64_t lat_bd_mark(uint32_t id, lat_seg_t seg, uint64_t t0)
+{
+    lat_seg_stat_t *s;
+    uint64_t t1;
+    uint64_t d;
+
+    if (!g_lat_bd_on) {
+        return 0;
+    }
+    t1 = get_cycles();
+    d = t1 - t0;
+    s = &g_lat_seg[id * LAT_SEG_NUM + seg];
+    if (s->cnt == 0 || d < s->min) {
+        s->min = d;
+    }
+    if (d > s->max) {
+        s->max = d;
+    }
+    s->cnt++;
+    s->sum += d;
+    s->hist[lat_hist_idx(d)]++;
+    return t1;
+}
+
+static void lat_bd_calibrate(void)
+{
+    uint64_t best = UINT64_MAX;
+    int i;
+
+    for (i = 0; i < 10000; i++) {
+        uint64_t a = get_cycles();
+        uint64_t b = get_cycles();
+
+        if (b - a < best) {
+            best = b - a;
+        }
+    }
+    g_lat_timer_cost = best;
+}
+
+static int lat_bd_init(const perftest_config_t *cfg)
+{
+    if (cfg->lat_breakdown == false) {
+        return 0;
+    }
+    g_lat_seg = calloc((size_t)cfg->jettys * LAT_SEG_NUM, sizeof(lat_seg_stat_t));
+    if (g_lat_seg == NULL) {
+        (void)fprintf(stderr, "Failed to alloc lat breakdown stats\n");
+        return -1;
+    }
+    lat_bd_calibrate();
+    g_lat_bd_on = true;
+    return 0;
+}
+
+static void lat_bd_fini(void)
+{
+    g_lat_bd_on = false;
+    free(g_lat_seg);
+    g_lat_seg = NULL;
+}
+
+static double lat_bd_pct(const lat_seg_stat_t *s, double p)
+{
+    uint64_t target;
+    uint64_t acc = 0;
+    uint32_t i;
+
+    if (s->cnt == 0) {
+        return 0.0;
+    }
+    target = (uint64_t)ceil((double)s->cnt * p);
+    for (i = 0; i < LAT_HIST_BUCKETS; i++) {
+        acc += s->hist[i];
+        if (acc >= target) {
+            return (double)lat_hist_low(i);
+        }
+    }
+    return (double)s->max;
+}
+
+static void print_lat_breakdown(const perftest_config_t *cfg, uint32_t id, double mhz)
+{
+    const lat_seg_stat_t *segs = &g_lat_seg[id * LAT_SEG_NUM];
+    double total = 0.0;
+    uint64_t marks = 0;
+    uint32_t i;
+
+    if (g_lat_seg == NULL || mhz <= 0.0) {
+        return;
+    }
+    for (i = 0; i < LAT_SEG_NUM; i++) {
+        if (segs[i].cnt == 0) {
+            continue;
+        }
+        total += (double)segs[i].sum / (double)segs[i].cnt;
+        marks++;
+    }
+    if (total <= 0.0) {
+        return;
+    }
+
+    (void)printf("\n --- write_lat breakdown: jetty %u, size %u B. Segments sum to one full\n"
+                 "     loop period (== RTT == 2x the t_median above). Histogram res ~6%%. ---\n",
+                 id, cfg->size);
+    (void)printf(" %-14s %-10s %-9s %-9s %-9s %-9s %-9s %-9s %s\n",
+                 "segment", "count", "avg[us]", "min[us]", "p50[us]", "p99[us]",
+                 "p99.9[us]", "max[us]", "share");
+    for (i = 0; i < LAT_SEG_NUM; i++) {
+        const lat_seg_stat_t *s = &segs[i];
+        double avg;
+
+        if (s->cnt == 0) {
+            continue;
+        }
+        avg = (double)s->sum / (double)s->cnt;
+        (void)printf(" %-14s %-10lu %-9.3f %-9.3f %-9.3f %-9.3f %-9.3f %-9.3f %5.1f%%\n",
+                     g_lat_seg_name[i], (unsigned long)s->cnt, avg / mhz,
+                     (double)s->min / mhz, lat_bd_pct(s, 0.5) / mhz,
+                     lat_bd_pct(s, PERFTEST_ITERS_99) / mhz,
+                     lat_bd_pct(s, PERFTEST_ITERS_99_9) / mhz,
+                     (double)s->max / mhz, 100.0 * avg / total);
+    }
+    (void)printf(" %-14s %-10s %-9.3f (== RTT; reported latency is half of this)\n",
+                 "TOTAL", "-", total / mhz);
+    (void)printf(" timer floor %.4f us per get_cycles() pair, %lu marks/iter"
+                 " => ~%.3f us of TOTAL is measurement overhead\n",
+                 (double)g_lat_timer_cost / mhz, (unsigned long)marks,
+                 (double)(g_lat_timer_cost * marks) / mhz);
+}
+
 static void write_lat_bind_flag_ptrs(perftest_gpu_buffer_t *gbuf,
     void *gpu_poll_va, void *gpu_post_va,
     volatile char **poll_buf, volatile char **post_buf)
@@ -594,6 +798,8 @@ static void *run_write_lat_simplex(void *arg)
 
     while (scnt < cfg->iters || ccnt < cfg->iters || rcnt < cfg->iters ||
         (cfg->time_type.bs.duration == 1 && run_ctx->state != END_STATE)) {
+        uint64_t bd = lat_bd_now();
+
         if ((rcnt < cfg->iters || cfg->time_type.bs.duration == 1) && !(scnt < 1 && is_server)) {
             rcnt += cfg->jfs_post_list;
             if (write_lat_wait_flag(gbuf, gpu_poll_va, poll_buf,
@@ -602,6 +808,7 @@ static void *run_write_lat_simplex(void *arg)
                 (void)fprintf(stderr, "Failed GPU flag poll, id:%u, rcnt:%lu\n", id, rcnt);
                 goto free_cr;
             }
+            bd = lat_bd_mark(id, LAT_SEG_WAIT, bd);
         }
 
         if (scnt < cfg->iters || cfg->time_type.bs.duration == 1) {
@@ -615,6 +822,7 @@ static void *run_write_lat_simplex(void *arg)
                 (void)fprintf(stderr, "Failed GPU flag store, id:%u, scnt:%lu\n", id, scnt);
                 goto free_cr;
             }
+            bd = lat_bd_mark(id, LAT_SEG_FLAG, bd);
 
             urma_status_t status;
             if (cfg->use_flat_api) {
@@ -639,6 +847,7 @@ static void *run_write_lat_simplex(void *arg)
                     id, (int)status, scnt, rcnt);
                 goto free_cr;
             }
+            bd = lat_bd_mark(id, LAT_SEG_POST, bd);
         }
 
         if (cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE) {
@@ -650,6 +859,7 @@ static void *run_write_lat_simplex(void *arg)
                 goto free_cr;
             }
             ccnt += cfg->jfs_post_list;
+            (void)lat_bd_mark(id, LAT_SEG_CQE, bd);
         }
 
         if (cfg->time_type.bs.duration == 1 && run_ctx->state == START_STATE) {
@@ -1525,6 +1735,10 @@ static int run_lat_test(perftest_context_t *ctx, perftest_config_t *cfg, void *(
     if (args == NULL) {
         return ENOMEM;
     }
+    if (lat_bd_init(cfg) != 0) {
+        free(args);
+        return ENOMEM;
+    }
     for (uint32_t i = 0; i < cfg->jettys; i++) {
         args[i].cfg = cfg;
         args[i].ctx = ctx;
@@ -1549,6 +1763,15 @@ static int run_lat_test(perftest_context_t *ctx, perftest_config_t *cfg, void *(
             print_lat_duration_report(ctx, cfg, id);
         }
     }
+
+    if (g_lat_bd_on) {
+        double mhz = get_cpu_mhz(cfg->cpu_freq_f);
+
+        for (uint32_t id = 0; id < cfg->jettys; id++) {
+            print_lat_breakdown(cfg, id, mhz);
+        }
+    }
+    lat_bd_fini();
     return 0;
 }
 
@@ -1697,7 +1920,8 @@ static void *run_write_lat_duplex(void *arg)
 
     while (scnt < cfg->iters || ccnt < cfg->iters || rcnt < cfg->iters ||
         (cfg->time_type.bs.duration == 1 && run_ctx->state != END_STATE)) {
-        
+        uint64_t bd = lat_bd_now();
+
         if ((rcnt < cfg->iters || cfg->time_type.bs.duration == 1) && !(scnt < 1 && is_server)) {
             rcnt += cfg->jfs_post_list;
             if (write_lat_wait_flag(gbuf, gpu_poll_va, poll_buf,
@@ -1706,12 +1930,14 @@ static void *run_write_lat_duplex(void *arg)
                 (void)fprintf(stderr, "Failed GPU flag poll, id:%u, rcnt:%lu\n", id, rcnt);
                 goto free_cr;
             }
+            bd = lat_bd_mark(id, LAT_SEG_WAIT, bd);
             /* --gpu-mode=proxy only (proxy_pure skips staging). */
             if (run_ctx->state != END_STATE && gbuf && perftest_gpu_proxy_stages()) {
                 if (perftest_gpu_stage_from_nic_range(gbuf, 0, cfg->size) != 0) {
                     fprintf(stderr, "stage_from_nic failed, id:%u, rcnt:%lu\n", id, rcnt);
                     goto free_cr;
                 }
+                bd = lat_bd_mark(id, LAT_SEG_STAGE_IN, bd);
             }
         }
 
@@ -1726,12 +1952,14 @@ static void *run_write_lat_duplex(void *arg)
                     fprintf(stderr, "stage_to_nic failed, id:%u, scnt:%lu\n", id, scnt);
                     goto free_cr;
                 }
+                bd = lat_bd_mark(id, LAT_SEG_STAGE_OUT, bd);
             }
             if (write_lat_store_flag(gbuf, gpu_post_va, post_buf,
                     (char)(scnt / cfg->jfs_post_list)) != 0) {
                 (void)fprintf(stderr, "Failed GPU flag store, id:%u, scnt:%lu\n", id, scnt);
                 goto free_cr;
             }
+            bd = lat_bd_mark(id, LAT_SEG_FLAG, bd);
 
             urma_jfs_wr_t *wr = &run_ctx->jfs_wr[id * cfg->jfs_post_list];
             urma_jfs_wr_t *bad_wr = NULL;
@@ -1744,6 +1972,7 @@ static void *run_write_lat_duplex(void *arg)
                     id, (int)status, scnt, rcnt);
                 goto free_cr;
             }
+            bd = lat_bd_mark(id, LAT_SEG_POST, bd);
         }
 
         if (cfg->time_type.bs.duration == 1 && run_ctx->state == END_STATE) {
@@ -1755,6 +1984,7 @@ static void *run_write_lat_duplex(void *arg)
                 goto free_cr;
             }
             ccnt += cfg->jfs_post_list;
+            (void)lat_bd_mark(id, LAT_SEG_CQE, bd);
         }
 
         if (cfg->time_type.bs.duration == 1 && run_ctx->state == START_STATE) {

@@ -203,6 +203,9 @@ default: disable.\n");
     (void)printf("                                             BW/LAT (NIC-on-shadow only).\n");
     (void)printf("                                peermem    : cuMemAlloc GPU VA + peermem pin.\n");
     (void)printf("                                direct     : cuMemAlloc + dma-buf fd export.\n");
+    (void)printf("  --lat_breakdown             write_lat only: split the loop period into\n");
+    (void)printf("                              wait_inbound / stage / store_flag / post / cqe_wait\n");
+    (void)printf("                              and print per-segment avg and percentiles.\n");
 }
 
 static perftest_cmd_type_t parse_command(const char *argv1)
@@ -320,6 +323,7 @@ static void init_cfg(perftest_config_t *cfg)
     cfg->token_policy = URMA_TOKEN_NONE;
     cfg->iters = (cfg->type == PERFTEST_BW) ? PERFTEST_DEF_ITERS_BW : PERFTEST_DEF_ITERS_LAT;
     cfg->no_peak = false;
+    cfg->lat_breakdown = false;
     cfg->jfs_post_list = 1;
     cfg->jetty_mode = PERFTEST_JETTY_DUPLEX;
     cfg->cq_mod = PERFTEST_DEF_CQ_NUM;
@@ -623,6 +627,7 @@ int perftest_parse_args(int argc, char *argv[], perftest_config_t *cfg)
         {"stdout",        no_argument,       NULL, PERFTEST_OPT_STDOUT },
         /* --gpu-mode={proxy|peermem|direct}; 缺省 = memalign (= NONE). */
         {"gpu-mode",      required_argument, NULL, PERFTEST_OPT_GPU_MODE },
+        {"lat_breakdown", no_argument,       NULL, PERFTEST_OPT_LAT_BREAKDOWN },
         {NULL,            no_argument,       NULL, '\0'}
     };
 
@@ -990,6 +995,13 @@ int perftest_parse_args(int argc, char *argv[], perftest_config_t *cfg)
                 cfg->gpu_mode = (int)m;
                 break;
             }
+            case PERFTEST_OPT_LAT_BREAKDOWN:
+                if (cfg->api_type != PERFTEST_WRITE || cfg->type != PERFTEST_LAT) {
+                    (void)fprintf(stderr, "Lat_breakdown only valid for write_lat tests\n");
+                    return -1;
+                }
+                cfg->lat_breakdown = true;
+                break;
             default:
                 usage(argv[0]);
                 return -1;

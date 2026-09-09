@@ -215,6 +215,8 @@ enum perftest_opts {
      *   docs/urma_gpu_mode_cli.md.
      */
     PERFTEST_OPT_GPU_MODE,
+    /* --lat_breakdown: per-segment accounting inside the write_lat loop. */
+    PERFTEST_OPT_LAT_BREAKDOWN,
 };
 
 typedef enum perftest_rate_limiter_units {
@@ -350,6 +352,9 @@ typedef struct perftest_config {
      * register_mem 走老路径 memalign. 见 perftest_gpu_alloc.h.
      */
     int      gpu_mode;       /* enum perftest_gpu_mode_t 值, 用 int 避免循环 include */
+
+    /* --lat_breakdown: split the write_lat loop period into named segments. */
+    bool lat_breakdown;
 } perftest_config_t;
 
 typedef struct perftest_value_range {
