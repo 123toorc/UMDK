@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "perftest_cuda_loader.h"
+#include "perftest_gpu_alloc.h"
 #include "perftest_metax_loader.h"
 #include "perftest_validation.h"
 
@@ -245,23 +246,13 @@ int perftest_gdr_eye_plant_host(void *send_base, uint32_t size)
     return 0;
 }
 
-int perftest_gdr_eye_plant(void *send_base, uint32_t size, bool is_device_va)
+int perftest_gdr_eye_plant_gpu(perftest_gpu_buffer_t *gbuf, void *send_base,
+                               uint32_t size)
 {
     char *tmp;
     int rc;
 
-    if (!is_device_va) {
-        return perftest_gdr_eye_plant_host(send_base, size);
-    }
-    if (send_base == NULL) {
-        return -1;
-    }
-    if (!perftest_metax_is_loaded() && !perftest_cuda_is_loaded()) {
-        V_LOG("FAIL: no MetaX/CUDA loader initialised");
-        return -1;
-    }
-    if (perftest_cuda_is_loaded() && perftest_cuda_set_current_ctx() != 0) {
-        V_LOG("FAIL: cuCtxSetCurrent");
+    if (gbuf == NULL || send_base == NULL) {
         return -1;
     }
     tmp = (char *)calloc(1, size);
@@ -272,33 +263,37 @@ int perftest_gdr_eye_plant(void *send_base, uint32_t size, bool is_device_va)
         free(tmp);
         return -1;
     }
-    rc = perftest_validation_memcpy_h2d(send_base, tmp, size);
+    rc = perftest_gpu_copy_h2d(gbuf, send_base, tmp, size);
     free(tmp);
     if (rc != 0) {
-        V_LOG("FAIL: memcpy H2D plant rc=%d", rc);
+        V_LOG("FAIL: GPU plant H2D rc=%d path=%s", rc,
+              perftest_gpu_flag_path(gbuf));
         return -1;
     }
     (void)fprintf(stderr,
-        "[gdr-verify] GPU planted \"%s\" at send[0] (payload size=%u)\n",
-        PERFTEST_GDR_EYE_MAGIC, size);
+        "[gdr-verify] GPU planted \"%s\" at send[0] (payload size=%u path=%s)\n",
+        PERFTEST_GDR_EYE_MAGIC, size, perftest_gpu_flag_path(gbuf));
     return 0;
 }
 
-int perftest_gdr_eye_init_gpu_recv(void *recv_dptr, uint32_t size)
+int perftest_gdr_eye_plant(void *send_base, uint32_t size, bool is_device_va)
+{
+    if (!is_device_va) {
+        return perftest_gdr_eye_plant_host(send_base, size);
+    }
+    /* Device plant needs a gpu buffer so BAR-mapped MetaX can use gdr_copy. */
+    return perftest_gdr_eye_plant_gpu(NULL, send_base, size);
+}
+
+int perftest_gdr_eye_init_gpu_recv(perftest_gpu_buffer_t *gbuf, void *recv_dptr,
+                                   uint32_t size)
 {
     size_t mark_len = strlen(PERFTEST_GDR_EYE_INIT_MARK);
     size_t copy_len;
     char  *tmp;
     int    rc;
 
-    if (recv_dptr == NULL || size == 0) {
-        return -1;
-    }
-    if (!perftest_metax_is_loaded() && !perftest_cuda_is_loaded()) {
-        V_LOG("FAIL: no MetaX/CUDA loader initialised");
-        return -1;
-    }
-    if (perftest_cuda_is_loaded() && perftest_cuda_set_current_ctx() != 0) {
+    if (gbuf == NULL || recv_dptr == NULL || size == 0) {
         return -1;
     }
     tmp = (char *)calloc(1, size);
@@ -312,33 +307,28 @@ int perftest_gdr_eye_init_gpu_recv(void *recv_dptr, uint32_t size)
     if (copy_len > 0) {
         memcpy(tmp, PERFTEST_GDR_EYE_INIT_MARK, copy_len);
     }
-    rc = perftest_validation_memcpy_h2d(recv_dptr, tmp, size);
+    rc = perftest_gpu_copy_h2d(gbuf, recv_dptr, tmp, size);
     free(tmp);
     if (rc != 0) {
-        V_LOG("FAIL: H2D init mark rc=%d", rc);
+        V_LOG("FAIL: GPU init-mark H2D rc=%d path=%s", rc,
+              perftest_gpu_flag_path(gbuf));
         return -1;
     }
     (void)fprintf(stderr,
-        "[gdr-verify] GPU recv prefilled with \"%s\" (expect overwrite by inbound WRITE)\n",
-        PERFTEST_GDR_EYE_INIT_MARK);
+        "[gdr-verify] GPU recv prefilled with \"%s\" (path=%s; expect overwrite by inbound WRITE)\n",
+        PERFTEST_GDR_EYE_INIT_MARK, perftest_gpu_flag_path(gbuf));
     return 0;
 }
 
-int perftest_gdr_eye_dump_gpu_recv(void *recv_dptr, uint32_t size)
+int perftest_gdr_eye_dump_gpu_recv(perftest_gpu_buffer_t *gbuf, void *recv_dptr,
+                                   uint32_t size)
 {
     size_t dump_len;
     size_t i;
     char  *tmp;
     int    rc;
 
-    if (recv_dptr == NULL || size == 0) {
-        return -1;
-    }
-    if (!perftest_metax_is_loaded() && !perftest_cuda_is_loaded()) {
-        V_LOG("FAIL: no MetaX/CUDA loader initialised");
-        return -1;
-    }
-    if (perftest_cuda_is_loaded() && perftest_cuda_set_current_ctx() != 0) {
+    if (gbuf == NULL || recv_dptr == NULL || size == 0) {
         return -1;
     }
     /* 打印 payload 前缀, 不含最后 flag 字节; 至少打到 magic 长度. */
@@ -350,15 +340,17 @@ int perftest_gdr_eye_dump_gpu_recv(void *recv_dptr, uint32_t size)
     if (tmp == NULL) {
         return -1;
     }
-    rc = perftest_validation_memcpy_d2h(tmp, recv_dptr, dump_len);
+    rc = perftest_gpu_copy_d2h(gbuf, tmp, recv_dptr, dump_len);
     if (rc != 0) {
         free(tmp);
-        V_LOG("FAIL: D2H dump rc=%d", rc);
+        V_LOG("FAIL: GPU dump D2H rc=%d path=%s", rc,
+              perftest_gpu_flag_path(gbuf));
         return -1;
     }
     tmp[dump_len] = '\0';
     (void)fprintf(stderr,
-        "[gdr-verify] GPU D2H recv[0..%zu): ascii=\"%s\"\n", dump_len, tmp);
+        "[gdr-verify] GPU D2H recv[0..%zu): ascii=\"%s\" path=%s\n",
+        dump_len, tmp, perftest_gpu_flag_path(gbuf));
     (void)fprintf(stderr, "[gdr-verify] GPU D2H recv hex:");
     for (i = 0; i < dump_len; i++) {
         (void)fprintf(stderr, " %02x", (unsigned char)tmp[i]);

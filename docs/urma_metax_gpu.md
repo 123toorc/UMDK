@@ -94,7 +94,7 @@ $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
 3. `LD_LIBRARY_PATH` 里不要有 NVIDIA `libgdrapi`；`UMDK_GDR_HOOK=0`
 4. 确认新二进制：`strings $ISO/bin/urma_perftest | grep "BAR selftest OK"`
 
-测延迟时 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`（debug dump 会 D2H 整段 recv）。
+测延迟时 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`。ON 时 gdr-verify 会在开跑前 plant/zero/dump GPU 缓冲；**BAR 已映射时走 `gdr_copy_*`，禁止 `mcMemcpy`**（MACA 对 GDR VA 做 `mcMemcpy` 会卡在 `mxkwCreateQueueBlock`，表格永远出不来）。
 
 ## gdr-verify（读 GPU 内容）
 
@@ -115,10 +115,13 @@ strings bin/urma_perftest | grep -E "gdr-verify|test GDR write|GPU_RECV_UNWRITTE
 跑 `write_lat_gpu --gpu-mode=metax` 时 stderr 应出现：
 
 - `[gdr-verify] PERFTEST_ENABLE_GPU_DEBUG=1`
+- `GPU buf ... ZEROED ... path=gdr-copy`（BAR 映射时；不要再出现 `mxkwCreateQueueBlock` 超时）
 - `GPU planted "test GDR write"` / `GPU recv prefilled with "GPU_RECV_UNWRITTEN"`
-- 结束后 D2H dump：`PASS: saw magic`（WRITE 落到 GPU）或 `FAIL: still INIT mark`（没落到 GPU）
+- 结束后 dump：`PASS: saw magic`（WRITE 落到 GPU）或 `FAIL: still INIT mark`（没落到 GPU）
 
-这条路径会 D2H 读 recv，**不要拿这时的 t_avg 当性能数**。测 latency 用 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`。
+这条路径会读 recv，**不要拿这时的 `t_avg` 当性能数**。测 latency 用 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`。
+
+若 ON 仍卡在 gdr-verify banner 之后、刷 `mxkwCreateQueueBlock`：二进制还是旧的（仍对 BAR VA 调 `mcMemcpy`）。确认 `strings` 有 `gdr_copy if BAR mapped`，并把新 `urma_perftest` 拷进 `$ISO/bin/`。
 
 ## 不要和 PR #38 混用
 

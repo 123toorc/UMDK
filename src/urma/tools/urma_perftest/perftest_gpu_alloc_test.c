@@ -186,9 +186,43 @@ int main(int argc, char **argv)
         EXPECT(perftest_gdr_eye_plant(buf, (uint32_t)sizeof(buf), false) == 0,
                "plant host via is_device_va=false");
         EXPECT(perftest_gdr_eye_plant(buf, (uint32_t)sizeof(buf), true) != 0,
-               "plant GPU without CUDA/MetaX must fail");
+               "plant GPU without gbuf/CUDA/MetaX must fail");
+        EXPECT(perftest_gdr_eye_plant_gpu(NULL, buf, (uint32_t)sizeof(buf)) != 0,
+               "plant_gpu NULL gbuf must fail");
+        EXPECT(perftest_gdr_eye_init_gpu_recv(NULL, buf, (uint32_t)sizeof(buf)) != 0,
+               "init_gpu_recv NULL gbuf must fail");
+        EXPECT(perftest_gdr_eye_dump_gpu_recv(NULL, buf, (uint32_t)sizeof(buf)) != 0,
+               "dump_gpu_recv NULL gbuf must fail");
         EXPECT(perftest_validation_memcpy_h2d(buf, buf, 1) != 0,
                "memcpy without GPU loader must fail");
+        EXPECT(perftest_gpu_copy_h2d(NULL, buf, buf, 1) != 0,
+               "copy_h2d without gbuf/GPU must fail");
+        EXPECT(perftest_gpu_copy_d2h(NULL, buf, buf, 1) != 0,
+               "copy_d2h without gbuf/GPU must fail");
+    }
+
+    /*
+     * BAR-mapped MetaX VA must not fall back to runtime memcpy (that path
+     * hangs MACA mxkwCreateQueueBlock). Without libgdrapi, copy must fail.
+     */
+    {
+        perftest_gpu_buffer_t fake;
+        char gpu[64];
+        char host[64];
+
+        memset(&fake, 0, sizeof(fake));
+        fake.gpu_ptr = gpu;
+        fake.bar_cpu_base = gpu;
+        fake.bar_map_size = sizeof(gpu);
+        fake.strategy = PERFTEST_GPU_ALLOC_METAX;
+        memset(host, 0x11, sizeof(host));
+        EXPECT(perftest_gpu_has_bar_map(&fake) == true, "fake BAR map");
+        EXPECT(perftest_gpu_copy_h2d(&fake, gpu, host, sizeof(host)) != 0,
+               "BAR-mapped copy_h2d without gdr_copy must not use memcpy");
+        EXPECT(perftest_gpu_copy_d2h(&fake, host, gpu, sizeof(host)) != 0,
+               "BAR-mapped copy_d2h without gdr_copy must not use memcpy");
+        EXPECT((unsigned char)gpu[0] != 0x11u,
+               "fake GPU buf must stay untouched without gdr_copy");
     }
 
     if (failures == 0) {

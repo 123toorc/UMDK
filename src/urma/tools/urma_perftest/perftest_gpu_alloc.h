@@ -86,6 +86,16 @@ int   perftest_gpu_flag_store(perftest_gpu_buffer_t *buf, void *gpu_flag_va,
                               char val);
 const char *perftest_gpu_flag_path(const perftest_gpu_buffer_t *buf);
 
+/*
+ * H2D/D2H for gdr-verify / GPU_DEBUG. Prefer gdr_copy_* when the BAR map
+ * covers [gpu_va, gpu_va+n). Never fall back to mcMemcpy/cuMemcpy on a
+ * BAR-mapped VA: MetaX MACA then stalls in mxkwCreateQueueBlock (type 21).
+ */
+int perftest_gpu_copy_h2d(perftest_gpu_buffer_t *buf, void *gpu_va,
+                          const void *host, size_t n);
+int perftest_gpu_copy_d2h(perftest_gpu_buffer_t *buf, void *host,
+                          void *gpu_va, size_t n);
+
 const char *perftest_gpu_alloc_strategy_name(perftest_gpu_alloc_strategy_t s);
 void perftest_gpu_alloc_set_force_fail_mask(unsigned mask);
 

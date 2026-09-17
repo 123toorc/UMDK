@@ -35,7 +35,8 @@ long   perftest_validation_check_gpu(void *dptr,           size_t size, uint32_t
 int  perftest_validation_fill (void *addr, size_t size, uint32_t seed, bool is_device_va);
 long perftest_validation_check(void *addr, size_t size, uint32_t seed, bool is_device_va);
 
-/* MetaX mcMemcpy if loaded, else CUDA cuMemcpy. Used by gdr-verify. */
+/* Runtime memcpy only. gdr-verify on BAR-mapped MetaX must use
+ * perftest_gpu_copy_* (mcMemcpy on a GDR VA hangs MACA copy-engine). */
 int perftest_validation_memcpy_h2d(void *dev, const void *host, size_t n);
 int perftest_validation_memcpy_d2h(void *host, void *dev, size_t n);
 
@@ -51,8 +52,13 @@ size_t      perftest_gdr_eye_min_size(void);
 int  perftest_gdr_eye_plant_host(void *send_base, uint32_t size);
 int  perftest_gdr_eye_plant(void *send_base, uint32_t size, bool is_device_va);
 
-int  perftest_gdr_eye_init_gpu_recv(void *recv_dptr, uint32_t size);
-int  perftest_gdr_eye_dump_gpu_recv(void *recv_dptr, uint32_t size);
+struct perftest_gpu_buffer;
+int  perftest_gdr_eye_plant_gpu(struct perftest_gpu_buffer *gbuf,
+                                void *send_base, uint32_t size);
+int  perftest_gdr_eye_init_gpu_recv(struct perftest_gpu_buffer *gbuf,
+                                    void *recv_dptr, uint32_t size);
+int  perftest_gdr_eye_dump_gpu_recv(struct perftest_gpu_buffer *gbuf,
+                                    void *recv_dptr, uint32_t size);
 
 #ifdef __cplusplus
 }

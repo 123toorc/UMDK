@@ -690,6 +690,30 @@ void *perftest_gpu_bar_from_gpu(const perftest_gpu_buffer_t *buf, void *gpu_va)
     return (char *)buf->bar_cpu_base + off;
 }
 
+static int gpu_bar_span(const perftest_gpu_buffer_t *buf, void *gpu_va, size_t n,
+                        void **bar_out)
+{
+    uintptr_t gpu_base;
+    uintptr_t gpu;
+    uintptr_t off;
+
+    if (bar_out == NULL || n == 0 || !perftest_gpu_has_bar_map(buf) ||
+        gpu_va == NULL) {
+        return -1;
+    }
+    gpu_base = (uintptr_t)buf->gpu_ptr;
+    gpu = (uintptr_t)gpu_va;
+    if (gpu < gpu_base) {
+        return -1;
+    }
+    off = gpu - gpu_base;
+    if (off >= buf->bar_map_size || n > buf->bar_map_size - off) {
+        return -1;
+    }
+    *bar_out = (char *)buf->bar_cpu_base + off;
+    return 0;
+}
+
 bool perftest_gpu_needs_cpu_flag(const perftest_gpu_buffer_t *buf)
 {
     if (buf == NULL || buf->cpu_flag == NULL) {
@@ -788,6 +812,55 @@ int perftest_gpu_flag_store(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char 
     }
     *(volatile char *)buf->cpu_flag = val;
     return gpu_memcpy_h2d(gpu_flag_va, buf->cpu_flag, 1);
+}
+
+int perftest_gpu_copy_h2d(perftest_gpu_buffer_t *buf, void *gpu_va,
+                          const void *host, size_t n)
+{
+    void *bar = NULL;
+    perftest_gdr_mh_t mh;
+
+    if (gpu_va == NULL || host == NULL || n == 0) {
+        return -1;
+    }
+    if (gpu_bar_span(buf, gpu_va, n, &bar) == 0) {
+        if (!perftest_gdrcopy_has_copy_ops()) {
+            GA_LOG("H2D FAIL: BAR mapped but no gdr_copy_* (not using runtime memcpy)");
+            return -1;
+        }
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_to(mh, bar, host, n) != 0) {
+            GA_LOG("H2D FAIL: gdr_copy_to n=%zu gpu=%p bar=%p", n, gpu_va, bar);
+            return -1;
+        }
+        bar_memory_fence();
+        return 0;
+    }
+    return gpu_memcpy_h2d(gpu_va, host, n);
+}
+
+int perftest_gpu_copy_d2h(perftest_gpu_buffer_t *buf, void *host,
+                          void *gpu_va, size_t n)
+{
+    void *bar = NULL;
+    perftest_gdr_mh_t mh;
+
+    if (gpu_va == NULL || host == NULL || n == 0) {
+        return -1;
+    }
+    if (gpu_bar_span(buf, gpu_va, n, &bar) == 0) {
+        if (!perftest_gdrcopy_has_copy_ops()) {
+            GA_LOG("D2H FAIL: BAR mapped but no gdr_copy_* (not using runtime memcpy)");
+            return -1;
+        }
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_from(mh, host, bar, n) != 0) {
+            GA_LOG("D2H FAIL: gdr_copy_from n=%zu gpu=%p bar=%p", n, gpu_va, bar);
+            return -1;
+        }
+        return 0;
+    }
+    return gpu_memcpy_d2h(host, gpu_va, n);
 }
 
 void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf)

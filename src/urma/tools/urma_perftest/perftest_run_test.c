@@ -128,7 +128,6 @@ static int write_lat_gpu_recv_all_zero(perftest_gpu_buffer_t *gbuf,
 {
     uint8_t *tmp;
     uint32_t i;
-    void *bar;
 
     if (out_all_zero == NULL) {
         return -1;
@@ -138,22 +137,11 @@ static int write_lat_gpu_recv_all_zero(perftest_gpu_buffer_t *gbuf,
         return 0;
     }
 
-    bar = perftest_gpu_bar_from_gpu(gbuf, gpu_recv);
-    if (bar != NULL) {
-        for (i = 0; i < nbytes; i++) {
-            if (((volatile uint8_t *)bar)[i] != 0) {
-                *out_all_zero = false;
-                break;
-            }
-        }
-        return 0;
-    }
-
     tmp = (uint8_t *)malloc(nbytes);
     if (tmp == NULL) {
         return -1;
     }
-    if (perftest_validation_memcpy_d2h(tmp, gpu_recv, nbytes) != 0) {
+    if (perftest_gpu_copy_d2h(gbuf, tmp, gpu_recv, nbytes) != 0) {
         free(tmp);
         return -1;
     }
@@ -206,13 +194,14 @@ static int write_lat_wait_flag(perftest_gpu_buffer_t *gbuf, void *gpu_poll_va,
                 if (timeout_s > 0u && now - t0 >= (double)timeout_s) {
                     char memcpy_b = b;
 
-                    if (gbuf->cpu_flag != NULL &&
-                        perftest_gpu_needs_cpu_flag(gbuf) == false) {
+                    if (perftest_gpu_has_bar_map(gbuf)) {
                         /*
-                         * BAR path timed out: peek via D2H to see if HBM has
-                         * the flag while BAR/gdr_copy did not.
+                         * Do not mcMemcpy a BAR-mapped VA (MetaX copy-engine
+                         * hangs). gdr_copy already failed in flag_load.
                          */
-                        if (perftest_validation_memcpy_d2h(&memcpy_b, gpu_poll_va,
+                        memcpy_b = (char)0x7e;
+                    } else if (gbuf->cpu_flag != NULL) {
+                        if (perftest_gpu_copy_d2h(gbuf, &memcpy_b, gpu_poll_va,
                                 1) != 0) {
                             memcpy_b = (char)0x7f;
                         }
@@ -1905,14 +1894,13 @@ free_cr:
 
 
 #if PERFTEST_ENABLE_GPU_DEBUG
-/* Diagnostic zero of GPU recv: use H2D, not WC BAR memset (can hang). */
+/* Diagnostic zero of GPU recv: gdr_copy on BAR, never WC memset / mcMemcpy. */
 static int write_lat_gpu_zero_buffer(perftest_gpu_buffer_t *gbuf, void *gpu_va,
     size_t nbytes)
 {
     void *zeros;
     int rc;
 
-    (void)gbuf;
     if (gpu_va == NULL || nbytes == 0) {
         return -1;
     }
@@ -1920,7 +1908,7 @@ static int write_lat_gpu_zero_buffer(perftest_gpu_buffer_t *gbuf, void *gpu_va,
     if (zeros == NULL) {
         return -1;
     }
-    rc = perftest_validation_memcpy_h2d(gpu_va, zeros, nbytes);
+    rc = perftest_gpu_copy_h2d(gbuf, gpu_va, zeros, nbytes);
     free(zeros);
     return rc;
 }
@@ -1946,24 +1934,26 @@ static void write_lat_gdr_eye_prepare(perftest_context_t *ctx, perftest_config_t
         if (is_dev) {
             if (write_lat_gpu_zero_buffer(gbuf, recv_base, ctx->buf_len) != 0) {
                 (void)fprintf(stderr,
-                    "[gdr-verify] FAIL: zero GPU buf seg=%u va=%p len=%lu\n",
-                    i, recv_base, (unsigned long)ctx->buf_len);
+                    "[gdr-verify] FAIL: zero GPU buf seg=%u va=%p len=%lu path=%s\n",
+                    i, recv_base, (unsigned long)ctx->buf_len,
+                    perftest_gpu_flag_path(gbuf));
             } else {
                 (void)fprintf(stderr,
                     "[gdr-verify] GPU buf seg=%u ZEROED va=%p len=%lu "
-                    "(recv@%p size=%u bar=%s); any non-zero after wait => DMA hit\n",
+                    "(recv@%p size=%u bar=%s path=%s); any non-zero after wait => DMA hit\n",
                     i, recv_base, (unsigned long)ctx->buf_len,
                     recv_base, cfg->size,
-                    perftest_gpu_has_bar_map(gbuf) ? "yes" : "no");
+                    perftest_gpu_has_bar_map(gbuf) ? "yes" : "no",
+                    perftest_gpu_flag_path(gbuf));
             }
             /* GPU-GPU (MetaX both sides): plant magic on send, INIT mark on recv. */
             if (eye) {
-                if (perftest_gdr_eye_plant(send_base, cfg->size, true) != 0) {
+                if (perftest_gdr_eye_plant_gpu(gbuf, send_base, cfg->size) != 0) {
                     (void)fprintf(stderr,
                         "[gdr-verify] FAIL: plant GPU send seg=%u va=%p\n",
                         i, send_base);
                 }
-                if (perftest_gdr_eye_init_gpu_recv(recv_base, cfg->size) != 0) {
+                if (perftest_gdr_eye_init_gpu_recv(gbuf, recv_base, cfg->size) != 0) {
                     (void)fprintf(stderr,
                         "[gdr-verify] FAIL: init GPU recv seg=%u va=%p\n",
                         i, recv_base);
@@ -2026,7 +2016,7 @@ static void write_lat_gdr_eye_finish(perftest_context_t *ctx, perftest_config_t 
                 cfg->size, ctx->local_buf[i]);
         }
         /* Always D2H-dump recv prefix: PASS magic / FAIL INIT / CHECK hex. */
-        (void)perftest_gdr_eye_dump_gpu_recv(ctx->local_buf[i], cfg->size);
+        (void)perftest_gdr_eye_dump_gpu_recv(gbuf, ctx->local_buf[i], cfg->size);
     }
 }
 #endif /* PERFTEST_ENABLE_GPU_DEBUG */
@@ -2043,7 +2033,7 @@ static int run_write_lat_once(perftest_context_t *ctx, perftest_config_t *cfg)
 #if PERFTEST_ENABLE_GPU_DEBUG
     (void)fprintf(stderr,
         "[gdr-verify] PERFTEST_ENABLE_GPU_DEBUG=1 "
-        "(plant magic + D2H dump GPU recv after write_lat)\n");
+        "(plant magic + dump GPU recv via gdr_copy if BAR mapped)\n");
     write_lat_gdr_eye_prepare(ctx, cfg);
 #endif
 
