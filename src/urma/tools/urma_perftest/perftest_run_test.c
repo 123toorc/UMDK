@@ -318,15 +318,6 @@ static int write_lat_zero_flags(perftest_context_t *ctx, perftest_config_t *cfg)
 
         write_lat_bind_flag_ptrs(gbuf, gpu_poll_va, gpu_post_va, &poll_buf, &post_buf);
 
-        if (i == 0 && perftest_gpu_is_device_va(gbuf)) {
-            (void)fprintf(stderr,
-                "[write_lat] GPU last-byte flags path=%s "
-                "(gdr-copy=BAR doorbell; memcpy=1B D2H/H2D; "
-                "WC *ptr is disabled). timeout=%us "
-                "PERFTEST_WRITE_LAT_FLAG_TIMEOUT_S\n",
-                perftest_gpu_flag_path(gbuf), write_lat_flag_timeout_s());
-        }
-
         if (perftest_gpu_is_device_va(gbuf)) {
             /* peermem/GDR need a CUDA ctx; MetaX BAR/mcMemcpy flags do not. */
             if (perftest_gpu_needs_cpu_flag(gbuf) &&
@@ -376,10 +367,6 @@ static int write_lat_ready_sync(const perftest_config_t *cfg)
         timeout_s = PERFTEST_WRITE_LAT_FLAG_TIMEOUT_DEF;
     }
 
-    (void)fprintf(stderr,
-        "[write_lat] handshake write_lat_ready (peer must run the same "
-        "write_lat/write_lat_gpu binary; timeout=%us)\n", timeout_s);
-
     for (i = 0; i < cfg->pair_num; i++) {
         int fd = cfg->comm.sock_fd[i];
 
@@ -395,7 +382,6 @@ static int write_lat_ready_sync(const perftest_config_t *cfg)
         }
         (void)sock_set_timeo(fd, 0);
     }
-    (void)fprintf(stderr, "[write_lat] handshake write_lat_ready OK\n");
     return 0;
 }
 

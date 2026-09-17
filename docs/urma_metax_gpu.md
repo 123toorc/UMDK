@@ -81,13 +81,9 @@ chmod +x "$ISO/run.sh"
 ```bash
 $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
   -d udmac0d1e2 -s 4096 -n 2000 -I 0 --eid_idx 0 --ctp
-# stderr 应有:
-#   [gdrcopy] OK: ... opened, gdr handle ready
-#   [gdrcopy] OK: dptr=... -> cpu=...
-#   [gpu-alloc] BAR map OK
-#   [write_lat] handshake write_lat_ready OK
-#   [write_lat] GPU last-byte flags path=gdr-copy
-# MACA 的 gdr_get_info 可能 mapped_size=0，代码会 WARN 后仍用 gdr_map，不应再 FAIL outside mapped
+# stderr 分配阶段: [gdrcopy] ... copy_to=yes / BAR map OK / BAR selftest OK
+# stdout 结果表头与数据行之间不应再插入 [write_lat] handshake / path= 日志
+# MACA 的 gdr_get_info 可能 mapped_size=0，代码会 WARN 后仍用 gdr_map
 # 卡在 handshake：对端必须是同一份 UMDK 的 write_lat / write_lat_gpu（先起 server，不要 -S）
 ```
 
@@ -96,7 +92,7 @@ $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
 1. `nm -D $MACA/lib/libmcruntime.so | grep mcMemRemap` 必须是 `T`/`W`，不能只有 `libgdrapi` 的 `UND`
 2. SDK 的 GDR kmod 要加载，`gdr_open` 不能 FAIL
 3. `LD_LIBRARY_PATH` 里不要有 NVIDIA `libgdrapi`；`UMDK_GDR_HOOK=0`
-4. 确认新二进制：`strings $ISO/bin/urma_perftest | grep "GPU last-byte flags path"`
+4. 确认新二进制：`strings $ISO/bin/urma_perftest | grep "BAR selftest OK"`
 
 测延迟时 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`（debug dump 会 D2H 整段 recv）。
 
