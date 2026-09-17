@@ -178,15 +178,6 @@ static int write_lat_wait_flag(perftest_gpu_buffer_t *gbuf, void *gpu_poll_va,
     uint64_t spins = 0;
     char b = 0;
 
-    if (expected == (char)1) {
-        (void)fprintf(stderr,
-            "[write_lat] poll last-byte expect=%d path=%s "
-            "(progress every %us, timeout %us)\n",
-            (int)expected, perftest_gpu_is_device_va(gbuf) ?
-                perftest_gpu_flag_path(gbuf) : "host",
-            PERFTEST_WRITE_LAT_FLAG_PROGRESS_S, timeout_s);
-    }
-
     if (perftest_gpu_is_device_va(gbuf)) {
 #if !PERFTEST_ENABLE_GPU_DEBUG
         (void)gpu_recv_base;
