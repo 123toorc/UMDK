@@ -47,6 +47,10 @@ typedef int (*pfn_gdr_unpin_buffer)(gdr_t g, gdr_mh_t handle);
 typedef int (*pfn_gdr_get_info)(gdr_t g, gdr_mh_t handle, gdr_info_t *info);
 typedef int (*pfn_gdr_map)(gdr_t g, gdr_mh_t handle, void **va, size_t size);
 typedef int (*pfn_gdr_unmap)(gdr_t g, gdr_mh_t handle, void *va, size_t size);
+typedef int (*pfn_gdr_copy_from_mapping)(gdr_mh_t handle, void *h_ptr,
+                                         void *map_d_ptr, size_t size);
+typedef int (*pfn_gdr_copy_to_mapping)(gdr_mh_t handle, void *map_d_ptr,
+                                       const void *h_ptr, size_t size);
 
 static void *g_lib;
 static gdr_t g_gdr;
@@ -60,6 +64,8 @@ static pfn_gdr_unpin_buffer g_unpin_buffer;
 static pfn_gdr_get_info g_get_info;
 static pfn_gdr_map g_map;
 static pfn_gdr_unmap g_unmap;
+static pfn_gdr_copy_from_mapping g_copy_from;
+static pfn_gdr_copy_to_mapping g_copy_to;
 
 static int env_disabled(void)
 {
@@ -289,10 +295,16 @@ int perftest_gdrcopy_loader_init(void)
         return -1;
     }
 
+    g_copy_from = (pfn_gdr_copy_from_mapping)dlsym(g_lib, "gdr_copy_from_mapping");
+    g_copy_to = (pfn_gdr_copy_to_mapping)dlsym(g_lib, "gdr_copy_to_mapping");
+
     g_loaded = 1;
     g_refcnt = 1;
-    GDR_LOG("OK: %s opened, gdr handle ready (BAR map for flag poll)",
-            opened != NULL ? opened : "libgdrapi");
+    GDR_LOG("OK: %s opened, gdr handle ready (copy_to=%s copy_from=%s; "
+            "WC *ptr is unsafe for write_lat flags)",
+            opened != NULL ? opened : "libgdrapi",
+            g_copy_to != NULL ? "yes" : "NO",
+            g_copy_from != NULL ? "yes" : "NO");
     return 0;
 }
 
@@ -322,11 +334,44 @@ void perftest_gdrcopy_loader_fini(void)
     g_get_info = NULL;
     g_map = NULL;
     g_unmap = NULL;
+    g_copy_from = NULL;
+    g_copy_to = NULL;
 }
 
 int perftest_gdrcopy_is_loaded(void)
 {
     return g_loaded;
+}
+
+int perftest_gdrcopy_has_copy_ops(void)
+{
+    return g_loaded && g_copy_from != NULL && g_copy_to != NULL;
+}
+
+int perftest_gdrcopy_copy_from(perftest_gdr_mh_t mh_in, void *host, void *bar_ptr,
+                               size_t n)
+{
+    gdr_mh_t mh;
+
+    if (!perftest_gdrcopy_has_copy_ops() || host == NULL || bar_ptr == NULL ||
+        n == 0) {
+        return -1;
+    }
+    mh.h = mh_in.h;
+    return g_copy_from(mh, host, bar_ptr, n);
+}
+
+int perftest_gdrcopy_copy_to(perftest_gdr_mh_t mh_in, void *bar_ptr,
+                             const void *host, size_t n)
+{
+    gdr_mh_t mh;
+
+    if (!perftest_gdrcopy_has_copy_ops() || host == NULL || bar_ptr == NULL ||
+        n == 0) {
+        return -1;
+    }
+    mh.h = mh_in.h;
+    return g_copy_to(mh, bar_ptr, host, n);
 }
 
 int perftest_gdrcopy_map(void *gpu_va, size_t size, void **out_map_raw,

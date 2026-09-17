@@ -72,8 +72,9 @@ chmod +x "$ISO/run.sh"
 1. `dlopen(libmcruntime, RTLD_GLOBAL)`  
 2. `dlopen(MACA libgdrapi, RTLD_NOW)`——缺 `mcMemRemap` 时返回失败，**不 abort**  
 3. `mcMalloc` 多分配 64KB，注册 VA 按 GPU page 对齐后再 `gdr_pin` / `gdr_map`  
-4. 成功：`write_lat` last-byte 走 BAR 忙等（`bar=mapped`）  
-5. 失败：仍 1B `mcMemcpy`（`bar=d2h-fallback`）
+4. 成功：`write_lat` last-byte 走 `gdr_copy_to/from_mapping` + `mfence`（`path=gdr-copy`）  
+5. 无 copy API / selftest 失败：1B `mcMemcpy`（`path=memcpy`）。**禁止**对 WC BAR 做 `*ptr` 忙等——store 到不了 HBM，两端会永远不出结果  
+6. 默认 60s 等不到门铃会 TIMEOUT 并打印 `got` / `memcpy_peek`（`PERFTEST_WRITE_LAT_FLAG_TIMEOUT_S=0` 关闭）
 
 确认：
 
@@ -84,8 +85,8 @@ $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
 #   [gdrcopy] OK: ... opened, gdr handle ready
 #   [gdrcopy] OK: dptr=... -> cpu=...
 #   [gpu-alloc] BAR map OK: ... (write_lat flags via GDR, not memcpy)
-#   [gpu-alloc] OK: ... bar=mapped
-# 不应有: skip NVIDIA libgdrapi / GDR BAR unavailable / mcMemRemap abort / bar=d2h-fallback
+#   [write_lat] GPU last-byte flags path=gdr-copy
+# 每 5s 不应一直停在 waiting last-byte flag；60s 仍停着会 TIMEOUT（不再无限挂）
 ```
 
 若仍是 `bar=d2h-fallback`（门铃还在走 mcMemcpy）：
@@ -93,7 +94,7 @@ $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
 1. `nm -D $MACA/lib/libmcruntime.so | grep mcMemRemap` 必须是 `T`/`W`，不能只有 `libgdrapi` 的 `UND`
 2. SDK 的 GDR kmod 要加载，`gdr_open` 不能 FAIL
 3. `LD_LIBRARY_PATH` 里不要有 NVIDIA `libgdrapi`；`UMDK_GDR_HOOK=0`
-4. 确认新二进制：`strings $ISO/bin/urma_perftest | grep "write_lat flags via GDR"`
+4. 确认新二进制：`strings $ISO/bin/urma_perftest | grep "GPU last-byte flags path"`
 
 测延迟时 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`（debug dump 会 D2H 整段 recv）。
 

@@ -63,8 +63,8 @@ static int try_map_gpu_bar(perftest_gpu_buffer_t *out)
     out->bar_cpu_base = cpu_base;
     out->bar_map_size = out->size;
     out->bar_mh = mh.h;
-    GA_LOG("BAR map OK: gpu=%p cpu=%p size=%zu (write_lat flags via GDR, not memcpy)",
-           out->gpu_ptr, cpu_base, out->size);
+    GA_LOG("BAR map OK: gpu=%p cpu=%p size=%zu", out->gpu_ptr, cpu_base,
+           out->size);
     return 0;
 }
 
@@ -83,17 +83,69 @@ static void unmap_gpu_bar(perftest_gpu_buffer_t *buf)
     buf->bar_mh = 0;
 }
 
+static void bar_memory_fence(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("mfence" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("dmb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+static int bar_selftest(perftest_gpu_buffer_t *out)
+{
+    perftest_gdr_mh_t mh;
+    char poke = 0x5a;
+    char got = 0;
+    void *bar;
+
+    if (out == NULL || !perftest_gpu_has_bar_map(out)) {
+        return -1;
+    }
+    if (!perftest_gdrcopy_has_copy_ops()) {
+        return -1;
+    }
+    bar = out->bar_cpu_base;
+    mh.h = out->bar_mh;
+    if (perftest_gdrcopy_copy_to(mh, bar, &poke, 1) != 0) {
+        GA_LOG("BAR selftest: gdr_copy_to_mapping failed");
+        return -1;
+    }
+    bar_memory_fence();
+    if (perftest_gdrcopy_copy_from(mh, &got, bar, 1) != 0) {
+        GA_LOG("BAR selftest: gdr_copy_from_mapping failed");
+        return -1;
+    }
+    poke = 0;
+    (void)perftest_gdrcopy_copy_to(mh, bar, &poke, 1);
+    bar_memory_fence();
+    if (got != 0x5a) {
+        GA_LOG("BAR selftest FAIL: wrote 0x5a read 0x%02x", (unsigned char)got);
+        return -1;
+    }
+    GA_LOG("BAR selftest OK (gdr_copy_to/from)");
+    return 0;
+}
+
 static int setup_cpu_flag_access(perftest_gpu_buffer_t *out)
 {
     /*
-     * MetaX: try MACA libgdrapi BAR first (libmcruntime already loaded
-     * RTLD_GLOBAL so mcMemRemap can resolve). RTLD_NOW on libgdrapi
-     * avoids process abort if the symbol is still missing.
+     * Try MACA/NVIDIA libgdrapi BAR. write_lat must NOT busy-wait on a WC
+     * mapped *ptr: stores may not reach HBM before the NIC DMA-reads the
+     * last-byte doorbell, so both sides spin forever.
+     * Keep a 1B memcpy scratch always (fallback + hang diagnostics).
      */
     if (try_map_gpu_bar(out) == 0) {
-        return 0;
-    }
-    if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
+        if (!perftest_gdrcopy_has_copy_ops()) {
+            GA_LOG("libgdrapi has no gdr_copy_*; write_lat flags use 1B memcpy "
+                   "(WC *ptr would hang forever)");
+        } else if (bar_selftest(out) != 0) {
+            GA_LOG("BAR selftest failed, unmap, write_lat flags use memcpy");
+            unmap_gpu_bar(out);
+        }
+    } else if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
         GA_LOG("MetaX: GDR BAR unavailable, 1B mcMemcpy flag fallback");
     }
     return alloc_cpu_flag_scratch(out);
@@ -643,12 +695,23 @@ bool perftest_gpu_needs_cpu_flag(const perftest_gpu_buffer_t *buf)
     if (buf == NULL || buf->cpu_flag == NULL) {
         return false;
     }
-    if (perftest_gpu_has_bar_map(buf)) {
+    if (perftest_gpu_has_bar_map(buf) && perftest_gdrcopy_has_copy_ops()) {
         return false;
     }
     return buf->strategy == PERFTEST_GPU_ALLOC_PEERMEM ||
            buf->strategy == PERFTEST_GPU_ALLOC_GDR ||
            buf->strategy == PERFTEST_GPU_ALLOC_METAX;
+}
+
+const char *perftest_gpu_flag_path(const perftest_gpu_buffer_t *buf)
+{
+    if (!perftest_gpu_is_device_va(buf)) {
+        return "host";
+    }
+    if (perftest_gpu_has_bar_map(buf) && perftest_gdrcopy_has_copy_ops()) {
+        return "gdr-copy";
+    }
+    return "memcpy";
 }
 
 static int gpu_memcpy_d2h(void *host, void *dev, size_t n)
@@ -675,7 +738,24 @@ static int gpu_memcpy_h2d(void *dev, const void *host, size_t n)
 
 int perftest_gpu_flag_load(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char *out)
 {
-    if (!perftest_gpu_needs_cpu_flag(buf) || gpu_flag_va == NULL || out == NULL) {
+    void *bar;
+    perftest_gdr_mh_t mh;
+    char tmp;
+
+    if (!perftest_gpu_is_device_va(buf) || gpu_flag_va == NULL || out == NULL) {
+        return -1;
+    }
+
+    bar = perftest_gpu_bar_from_gpu(buf, gpu_flag_va);
+    if (bar != NULL && perftest_gdrcopy_has_copy_ops()) {
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_from(mh, &tmp, bar, 1) == 0) {
+            *out = tmp;
+            return 0;
+        }
+    }
+
+    if (buf->cpu_flag == NULL) {
         return -1;
     }
     if (gpu_memcpy_d2h(buf->cpu_flag, gpu_flag_va, 1) != 0) {
@@ -687,7 +767,23 @@ int perftest_gpu_flag_load(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char *
 
 int perftest_gpu_flag_store(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char val)
 {
-    if (!perftest_gpu_needs_cpu_flag(buf) || gpu_flag_va == NULL) {
+    void *bar;
+    perftest_gdr_mh_t mh;
+
+    if (!perftest_gpu_is_device_va(buf) || gpu_flag_va == NULL) {
+        return -1;
+    }
+
+    bar = perftest_gpu_bar_from_gpu(buf, gpu_flag_va);
+    if (bar != NULL && perftest_gdrcopy_has_copy_ops()) {
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_to(mh, bar, &val, 1) == 0) {
+            bar_memory_fence();
+            return 0;
+        }
+    }
+
+    if (buf->cpu_flag == NULL) {
         return -1;
     }
     *(volatile char *)buf->cpu_flag = val;

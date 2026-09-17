@@ -8,6 +8,9 @@
  * History: 2022-04-03   create file
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +19,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <time.h>
 
 #include "urma_api.h"
 #include "urma_ubagg.h"
@@ -50,8 +54,36 @@
 #define PERFTEST_IMM_DATA (0x20230416)
 #define PERFTEST_FLAG_USER_CTX (63)
 
-/* write_lat last-byte flag: BAR map when available, else 1B D2H/H2D fallback. */
+/* write_lat last-byte flag: gdr_copy_* on BAR, else 1B D2H/H2D. Never WC *ptr. */
 #define PERFTEST_GPU_ZERO_POLL_LOG_EVERY 1000000u
+#define PERFTEST_WRITE_LAT_FLAG_TIMEOUT_DEF 60u
+#define PERFTEST_WRITE_LAT_FLAG_PROGRESS_S 5u
+
+static unsigned write_lat_flag_timeout_s(void)
+{
+    const char *e = getenv("PERFTEST_WRITE_LAT_FLAG_TIMEOUT_S");
+    char *end = NULL;
+    unsigned long v;
+
+    if (e == NULL || e[0] == '\0') {
+        return PERFTEST_WRITE_LAT_FLAG_TIMEOUT_DEF;
+    }
+    v = strtoul(e, &end, 10);
+    if (end == e) {
+        return PERFTEST_WRITE_LAT_FLAG_TIMEOUT_DEF;
+    }
+    return (unsigned)v;
+}
+
+static double monotonic_s(void)
+{
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0.0;
+    }
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
 
 static void write_lat_bind_flag_ptrs(perftest_gpu_buffer_t *gbuf,
     void *gpu_poll_va, void *gpu_post_va,
@@ -81,8 +113,8 @@ static void write_lat_bind_flag_ptrs(perftest_gpu_buffer_t *gbuf,
     *post_buf = (volatile char *)bar_post;
 #if PERFTEST_ENABLE_GPU_DEBUG
     (void)fprintf(stderr,
-        "[gdrcopy] write_lat flag poll/store via BAR cpu map "
-        "(poll=%p post=%p; no D2H hot path)\n",
+        "[gdrcopy] BAR mapped poll=%p post=%p; flags use gdr_copy_* or memcpy, "
+        "not WC *ptr\n",
         bar_poll, bar_post);
 #endif
 }
@@ -137,21 +169,61 @@ static int write_lat_wait_flag(perftest_gpu_buffer_t *gbuf, void *gpu_poll_va,
     volatile char *poll_buf, char expected, volatile duration_states_t *state,
     void *gpu_recv_base, uint32_t recv_bytes)
 {
-    if (perftest_gpu_needs_cpu_flag(gbuf)) {
-        char b;
-#if PERFTEST_ENABLE_GPU_DEBUG
-        uint64_t spins = 0;
-#else
+    unsigned timeout_s = write_lat_flag_timeout_s();
+    double t0 = monotonic_s();
+    double last_log = t0;
+    uint64_t spins = 0;
+    char b = 0;
+
+    if (perftest_gpu_is_device_va(gbuf)) {
+#if !PERFTEST_ENABLE_GPU_DEBUG
         (void)gpu_recv_base;
         (void)recv_bytes;
 #endif
-
         do {
             if (perftest_gpu_flag_load(gbuf, gpu_poll_va, &b) != 0) {
                 return -1;
             }
-#if PERFTEST_ENABLE_GPU_DEBUG
             spins++;
+            if (b == expected || *state == END_STATE) {
+                return 0;
+            }
+            {
+                double now = monotonic_s();
+
+                if (now - last_log >= (double)PERFTEST_WRITE_LAT_FLAG_PROGRESS_S) {
+                    (void)fprintf(stderr,
+                        "[write_lat] waiting last-byte flag expect=%d got=%d "
+                        "path=%s spins=%lu elapsed=%.0fs "
+                        "(hang here => doorbell not visible to CPU)\n",
+                        (int)expected, (int)b, perftest_gpu_flag_path(gbuf),
+                        (unsigned long)spins, now - t0);
+                    last_log = now;
+                }
+                if (timeout_s > 0u && now - t0 >= (double)timeout_s) {
+                    char memcpy_b = b;
+
+                    if (gbuf->cpu_flag != NULL &&
+                        perftest_gpu_needs_cpu_flag(gbuf) == false) {
+                        /*
+                         * BAR path timed out: peek via D2H to see if HBM has
+                         * the flag while BAR/gdr_copy did not.
+                         */
+                        if (perftest_validation_memcpy_d2h(&memcpy_b, gpu_poll_va,
+                                1) != 0) {
+                            memcpy_b = (char)0x7f;
+                        }
+                    }
+                    (void)fprintf(stderr,
+                        "[write_lat] TIMEOUT %us waiting flag expect=%d "
+                        "path=%s got=%d memcpy_peek=%d gpu=%p "
+                        "(export PERFTEST_WRITE_LAT_FLAG_TIMEOUT_S=0 to wait forever)\n",
+                        timeout_s, (int)expected, perftest_gpu_flag_path(gbuf),
+                        (int)b, (int)memcpy_b, gpu_poll_va);
+                    return -1;
+                }
+            }
+#if PERFTEST_ENABLE_GPU_DEBUG
             if ((spins % PERFTEST_GPU_ZERO_POLL_LOG_EVERY) == 0 &&
                 gpu_recv_base != NULL && recv_bytes > 0) {
                 bool all_zero = true;
@@ -177,18 +249,38 @@ static int write_lat_wait_flag(perftest_gpu_buffer_t *gbuf, void *gpu_poll_va,
                 }
             }
 #endif
-        } while (b != expected && *state != END_STATE);
-        return 0;
+        } while (1);
     }
-    while (*poll_buf != expected && *state != END_STATE) {
-    }
-    return 0;
+
+    do {
+        if (*poll_buf == expected || *state == END_STATE) {
+            return 0;
+        }
+        spins++;
+        if (timeout_s > 0u) {
+            double now = monotonic_s();
+
+            if (now - last_log >= (double)PERFTEST_WRITE_LAT_FLAG_PROGRESS_S) {
+                (void)fprintf(stderr,
+                    "[write_lat] waiting host last-byte expect=%d got=%d "
+                    "elapsed=%.0fs\n",
+                    (int)expected, (int)(*poll_buf), now - t0);
+                last_log = now;
+            }
+            if (now - t0 >= (double)timeout_s) {
+                (void)fprintf(stderr,
+                    "[write_lat] TIMEOUT %us waiting host flag expect=%d got=%d\n",
+                    timeout_s, (int)expected, (int)(*poll_buf));
+                return -1;
+            }
+        }
+    } while (1);
 }
 
 static int write_lat_store_flag(perftest_gpu_buffer_t *gbuf, void *gpu_post_va,
     volatile char *post_buf, char val)
 {
-    if (perftest_gpu_needs_cpu_flag(gbuf)) {
+    if (perftest_gpu_is_device_va(gbuf)) {
         return perftest_gpu_flag_store(gbuf, gpu_post_va, val);
     }
     *post_buf = val;
@@ -222,6 +314,15 @@ static int write_lat_zero_flags(perftest_context_t *ctx, perftest_config_t *cfg)
         volatile char *poll_buf = (volatile char *)gpu_poll_va;
 
         write_lat_bind_flag_ptrs(gbuf, gpu_poll_va, gpu_post_va, &poll_buf, &post_buf);
+
+        if (i == 0 && perftest_gpu_is_device_va(gbuf)) {
+            (void)fprintf(stderr,
+                "[write_lat] GPU last-byte flags path=%s "
+                "(gdr-copy=BAR doorbell; memcpy=1B D2H/H2D; "
+                "WC *ptr is disabled). timeout=%us "
+                "PERFTEST_WRITE_LAT_FLAG_TIMEOUT_S\n",
+                perftest_gpu_flag_path(gbuf), write_lat_flag_timeout_s());
+        }
 
         if (perftest_gpu_is_device_va(gbuf)) {
             /* peermem/GDR need a CUDA ctx; MetaX BAR/mcMemcpy flags do not. */
@@ -1781,23 +1882,15 @@ free_cr:
 
 
 #if PERFTEST_ENABLE_GPU_DEBUG
-/* peermem/GDR diagnostic: zero GPU buf; prefer BAR memset when mapped. */
+/* Diagnostic zero of GPU recv: use H2D, not WC BAR memset (can hang). */
 static int write_lat_gpu_zero_buffer(perftest_gpu_buffer_t *gbuf, void *gpu_va,
     size_t nbytes)
 {
     void *zeros;
-    void *bar;
     int rc;
 
+    (void)gbuf;
     if (gpu_va == NULL || nbytes == 0) {
-        return -1;
-    }
-    bar = perftest_gpu_bar_from_gpu(gbuf, gpu_va);
-    if (bar != NULL) {
-        memset(bar, 0, nbytes);
-        return 0;
-    }
-    if (perftest_cuda_is_loaded() && perftest_cuda_set_current_ctx() != 0) {
         return -1;
     }
     zeros = calloc(1, nbytes);

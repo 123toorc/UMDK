@@ -84,6 +84,7 @@ int   perftest_gpu_flag_load(perftest_gpu_buffer_t *buf, void *gpu_flag_va,
                              char *out);
 int   perftest_gpu_flag_store(perftest_gpu_buffer_t *buf, void *gpu_flag_va,
                               char val);
+const char *perftest_gpu_flag_path(const perftest_gpu_buffer_t *buf);
 
 const char *perftest_gpu_alloc_strategy_name(perftest_gpu_alloc_strategy_t s);
 void perftest_gpu_alloc_set_force_fail_mask(unsigned mask);
