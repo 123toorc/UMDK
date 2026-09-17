@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "perftest_gpu_alloc.h"
+#include "perftest_metax_loader.h"
 #include "perftest_validation.h"
 
 /* 简洁 print 宏, 与被测代码一致用 __func__. */
@@ -162,6 +163,9 @@ int main(int argc, char **argv)
                "from_string mx must fail");
         EXPECT(perftest_gpu_mode_from_string("maca",    &m) != 0,
                "from_string maca must fail");
+        EXPECT(perftest_metax_is_loaded() == 0, "no MACA in this test");
+        EXPECT(perftest_metax_has_mc_mem_remap() == 0,
+               "mcMemRemap absent without libmcruntime");
     }
 
     /*

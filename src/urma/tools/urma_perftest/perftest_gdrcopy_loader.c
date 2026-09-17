@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include "perftest_gdrcopy_loader.h"
+#include "perftest_metax_loader.h"
 
 #include <dlfcn.h>
 #include <link.h>
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define GDR_LOG(fmt, ...) \
     (void)fprintf(stderr, "[gdrcopy] %s: " fmt "\n", __func__, ##__VA_ARGS__)
@@ -66,6 +68,14 @@ static int env_disabled(void)
     return (e != NULL && e[0] == '1' && e[1] == '\0');
 }
 
+static int path_is_maca(const char *path)
+{
+    return path != NULL &&
+           (strstr(path, "metax_lib") != NULL ||
+            strstr(path, "/maca/") != NULL ||
+            strstr(path, "/maca-") != NULL);
+}
+
 static int gdrapi_is_maca(void *lib, const char *hint)
 {
     struct link_map *map = NULL;
@@ -75,44 +85,76 @@ static int gdrapi_is_maca(void *lib, const char *hint)
         map != NULL && map->l_name != NULL && map->l_name[0] != '\0') {
         path = map->l_name;
     }
-    if (path != NULL &&
-        (strstr(path, "metax_lib") != NULL ||
-         strstr(path, "/maca/") != NULL ||
-         strstr(path, "/maca-") != NULL)) {
+    if (path_is_maca(path)) {
         return 1;
     }
-    /* MACA gdrapi pulls mcMemRemap from libmcruntime; NVIDIA gdrcopy does not. */
+    /* MACA gdrapi imports/exports mcMemRemap; NVIDIA gdrcopy does not. */
     return (lib != NULL && dlsym(lib, "mcMemRemap") != NULL);
 }
 
-static void *dlopen_nvidia_gdrapi(const char *path, const char **opened_path)
+/*
+ * RTLD_NOW: missing mcMemRemap → dlopen returns NULL instead of
+ * "symbol lookup error" aborting the process on first gdr_open.
+ */
+static void *dlopen_gdrapi_now(const char *path)
 {
     void *lib;
 
     (void)dlerror();
-    lib = dlopen(path, RTLD_LAZY);
+    lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    return lib;
+}
+
+static void *dlopen_selected_gdrapi(const char *path)
+{
+    void *lib;
+    int maca;
+    int want_maca = perftest_metax_is_loaded();
+
+    lib = dlopen_gdrapi_now(path);
     if (lib == NULL) {
         return NULL;
     }
-    if (gdrapi_is_maca(lib, path)) {
-        GDR_LOG("skip MACA libgdrapi %s (mcMemRemap ABI, not NVIDIA gdrcopy)",
+    maca = gdrapi_is_maca(lib, path);
+    if (want_maca) {
+        if (!maca) {
+            GDR_LOG("skip NVIDIA libgdrapi %s (MetaX needs MACA gdrapi)", path);
+            dlclose(lib);
+            return NULL;
+        }
+        if (!perftest_metax_has_mc_mem_remap()) {
+            GDR_LOG("skip MACA libgdrapi %s (libmcruntime has no mcMemRemap)",
+                    path);
+            dlclose(lib);
+            return NULL;
+        }
+    } else if (maca) {
+        GDR_LOG("skip MACA libgdrapi %s (not --gpu-mode=metax; would need mcMemRemap)",
                 path);
         dlclose(lib);
         return NULL;
     }
-    if (opened_path != NULL) {
-        *opened_path = path;
-    }
     return lib;
+}
+
+static void add_path(const char **list, int *n, int cap, const char *p)
+{
+    int i;
+
+    if (p == NULL || p[0] == '\0' || *n >= cap) {
+        return;
+    }
+    for (i = 0; i < *n; i++) {
+        if (strcmp(list[i], p) == 0) {
+            return;
+        }
+    }
+    list[(*n)++] = p;
 }
 
 static void *try_dlopen_gdrapi(const char **opened_path)
 {
-    /*
-     * Default linker path often omits /usr/local/lib (common gdrcopy
-     * prefix install). Try sonames first, then absolute fallbacks.
-     */
-    static const char *const candidates[] = {
+    static const char *const nvidia_candidates[] = {
         "libgdrapi.so.2",
         "libgdrapi.so",
         "/usr/local/lib/libgdrapi.so.2",
@@ -130,20 +172,57 @@ static void *try_dlopen_gdrapi(const char **opened_path)
         NULL,
     };
     const char *env = getenv("PERFTEST_GDRCOPY_LIB");
+    const char *home = getenv("MACA_PATH");
     void *lib;
+    static char opened_buf[512];
     int i;
+    int n = 0;
+    const char *ordered[32];
+    static char maca_a[512];
+    static char maca_b[512];
+    static char maca_c[512];
+    static char maca_d[512];
+    static char maca_opt[512];
+    static char maca_opt64[512];
 
-    if (env != NULL && env[0] != '\0') {
-        lib = dlopen_nvidia_gdrapi(env, opened_path);
-        if (lib != NULL) {
-            return lib;
-        }
-        GDR_LOG("PERFTEST_GDRCOPY_LIB=%s not usable", env);
+    if (perftest_metax_is_loaded() && !perftest_metax_has_mc_mem_remap()) {
+        GDR_LOG("MetaX runtime loaded but mcMemRemap missing — not opening libgdrapi");
+        return NULL;
     }
 
-    for (i = 0; candidates[i] != NULL; i++) {
-        lib = dlopen_nvidia_gdrapi(candidates[i], opened_path);
+    if (env != NULL && env[0] != '\0') {
+        add_path(ordered, &n, 32, env);
+    }
+    if (perftest_metax_is_loaded()) {
+        if (home != NULL && home[0] != '\0') {
+            snprintf(maca_a, sizeof(maca_a), "%s/lib/libgdrapi.so.2", home);
+            snprintf(maca_b, sizeof(maca_b), "%s/lib/libgdrapi.so", home);
+            snprintf(maca_c, sizeof(maca_c), "%s/lib64/libgdrapi.so.2", home);
+            snprintf(maca_d, sizeof(maca_d), "%s/lib64/libgdrapi.so", home);
+            add_path(ordered, &n, 32, maca_a);
+            add_path(ordered, &n, 32, maca_b);
+            add_path(ordered, &n, 32, maca_c);
+            add_path(ordered, &n, 32, maca_d);
+        }
+        snprintf(maca_opt, sizeof(maca_opt), "/opt/maca/lib/libgdrapi.so.2");
+        snprintf(maca_opt64, sizeof(maca_opt64), "/opt/maca/lib64/libgdrapi.so.2");
+        add_path(ordered, &n, 32, maca_opt);
+        add_path(ordered, &n, 32, maca_opt64);
+    }
+    for (i = 0; nvidia_candidates[i] != NULL && n < 32; i++) {
+        add_path(ordered, &n, 32, nvidia_candidates[i]);
+    }
+
+    for (i = 0; i < n; i++) {
+        if (ordered[i][0] == '/' && access(ordered[i], R_OK) != 0) {
+            continue;
+        }
+        lib = dlopen_selected_gdrapi(ordered[i]);
         if (lib != NULL) {
+            snprintf(opened_buf, sizeof(opened_buf), "%s", ordered[i]);
+            if (opened_path != NULL) {
+                *opened_path = opened_buf;
+            }
             return lib;
         }
     }
@@ -165,10 +244,9 @@ int perftest_gdrcopy_loader_init(void)
 
     g_lib = try_dlopen_gdrapi(&opened);
     if (g_lib == NULL) {
-        GDR_LOG("FAIL: dlopen libgdrapi — install gdrcopy, or "
-                "export PERFTEST_GDRCOPY_LIB=/usr/local/lib/libgdrapi.so.2 "
-                "(and/or: echo /usr/local/lib > /etc/ld.so.conf.d/gdrcopy.conf "
-                "&& ldconfig)");
+        GDR_LOG("FAIL: dlopen libgdrapi — NVIDIA: install gdrcopy / "
+                "PERFTEST_GDRCOPY_LIB=...; MetaX: MACA libgdrapi after "
+                "libmcruntime with mcMemRemap, no PERFTEST_DISABLE_GDRCOPY");
         return -1;
     }
 
@@ -204,7 +282,8 @@ int perftest_gdrcopy_loader_init(void)
 
     g_gdr = g_open();
     if (g_gdr == NULL) {
-        GDR_LOG("FAIL: gdr_open (is gdrdrv loaded? try: lsmod | grep gdrdrv)");
+        GDR_LOG("FAIL: gdr_open (NVIDIA: lsmod | grep gdrdrv; "
+                "MetaX: SDK gdr/kmod + libgdrapi matching libmcruntime)");
         dlclose(g_lib);
         g_lib = NULL;
         return -1;

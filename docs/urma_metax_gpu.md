@@ -24,6 +24,66 @@ urma_perftest write_bw_gpu --use_metax=0    -d <ub_dev>
 
 库搜索：`PERFTEST_METAX_LIB`、`$MACA_PATH/{lib,lib64}`、`/opt/maca`、`/usr/local/maca`、默认 linker path。
 
+## write_lat 走 MACA GDR BAR（不要 mcMemcpy 门铃）
+
+数据面仍是 `mcMalloc` + 内核 `metax_p2p`。门铃要 CPU 映射 GPU last-byte：用 **沐曦 `libgdrapi` + `mcMemRemap`**，不是 NVIDIA gdrcopy。
+
+### 环境（node3 isolate）
+
+不要 `UMDK_GDR_HOOK`、不要 NVIDIA `libcuda`/`libgdrapi`、**不要** `PERFTEST_DISABLE_GDRCOPY=1`。沐曦 `libgdrapi` **要留在** `metax_lib`（或 `$MACA_PATH/lib`）。
+
+```bash
+ISO=/home/tong/umdk_gpu_isolated
+MACA=/opt/maca-3.7.0
+
+# 1) 符号必须在 runtime 里，否则 BAR 仍会失败（代码会退回 mcMemcpy，不再 abort）
+nm -D "$MACA/lib/libmcruntime.so" | grep mcMemRemap
+# 需要看到 T 或 W 的 mcMemRemap。若只有 libgdrapi 的 UND、runtime 没有，升级 MACA。
+
+# 2) 内核侧 GDR 设备（名称以 SDK 为准）
+lsmod | grep -iE 'gdr|metax'
+ls /dev/gdr* /dev/nvidia-uvm /dev/mx* 2>/dev/null || true
+
+# 3) isolate 库：URMA 在 lib/，MACA 在 metax_lib（含 libgdrapi）
+rm -f "$ISO/lib"/libgdrapi.so* "$ISO/lib/libgdr_geforce_hook.so"
+rsync -a --delete "$MACA/lib/" "$ISO/lib/metax_lib/"
+
+# 4) run.sh
+cat > "$ISO/run.sh" << 'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+ISO="$(cd "$(dirname "$0")" && pwd)"
+export MACA_PATH="${MACA_PATH:-/opt/maca-3.7.0}"
+export PATH="$MACA_PATH/bin:${PATH:-}"
+export LD_LIBRARY_PATH="$ISO/lib:$ISO/lib/urma:$ISO/lib/metax_lib"
+unset LD_PRELOAD
+export UMDK_GDR_HOOK=0
+unset PERFTEST_DISABLE_GDRCOPY
+export PERFTEST_GDRCOPY_LIB="${PERFTEST_GDRCOPY_LIB:-$MACA_PATH/lib/libgdrapi.so.2}"
+exec "$@"
+EOF
+chmod +x "$ISO/run.sh"
+```
+
+### 代码行为
+
+1. `dlopen(libmcruntime, RTLD_GLOBAL)`  
+2. `dlopen(MACA libgdrapi, RTLD_NOW)`——缺 `mcMemRemap` 时返回失败，**不 abort**  
+3. `gdr_pin` / `gdr_map` 映射 `mcMalloc` 指针  
+4. 成功：`write_lat` last-byte 走 BAR 忙等（`bar=mapped`）  
+5. 失败：仍 1B `mcMemcpy`（`bar=d2h-fallback`）
+
+确认：
+
+```bash
+$ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
+  -d udmac0d1e2 -s 4096 -n 2000 -I 0 --eid_idx 0 --ctp
+# stderr 应有: [gdrcopy] OK: ... BAR map  以及  [gpu-alloc] BAR map OK
+# 不应有: skip gdrcopy BAR / GDR BAR unavailable / mcMemRemap abort
+```
+
+测延迟时 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`（debug dump 会 D2H 整段 recv）。
+
 ## gdr-verify（读 GPU 内容）
 
 `write_lat_gpu` 的 content verifier 由 **编译开关** 打开，不是 CLI：

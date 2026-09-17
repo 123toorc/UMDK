@@ -7,7 +7,9 @@
  * last-byte flags without cuMemcpyDtoH in the hot path.
  *
  * Runtime needs: gdrdrv.ko (or dmabuf mmap backend) + libgdrapi.so,
- * Tesla/Quadro GPU with GPUDirect RDMA. Disable with PERFTEST_DISABLE_GDRCOPY=1.
+ * Tesla/Quadro GPU with GPUDirect RDMA, or MetaX MACA libgdrapi after
+ * libmcruntime (RTLD_GLOBAL) so mcMemRemap resolves. Disable with
+ * PERFTEST_DISABLE_GDRCOPY=1.
  */
 
 #ifndef PERFTEST_GDRCOPY_LOADER_H

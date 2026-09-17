@@ -61,7 +61,15 @@ static void *try_dlopen(const char *path)
     if (!path_ok(path)) {
         return NULL;
     }
-    h = dlopen(path, RTLD_LAZY);
+    /*
+     * RTLD_GLOBAL so MACA libgdrapi can resolve mcMemRemap from this
+     * object instead of aborting the process on first gdr_open.
+     */
+    (void)dlerror();
+    h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    if (h == NULL) {
+        h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+    }
     if (h == NULL) {
         MX_LOG("dlopen %s failed: %s", path, dlerror());
     }
@@ -127,7 +135,11 @@ static void *open_mcruntime(void)
     }
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        h = dlopen(names[i], RTLD_LAZY);
+        (void)dlerror();
+        h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h == NULL) {
+            h = dlopen(names[i], RTLD_LAZY | RTLD_GLOBAL);
+        }
         if (h != NULL) {
             MX_LOG("loaded %s from default linker path", names[i]);
             return h;
@@ -174,8 +186,23 @@ int perftest_metax_loader_init(void)
     }
 
     g_loaded = 1;
-    MX_LOG("loaded MetaX MACA runtime");
+    MX_LOG("loaded MetaX MACA runtime (mcMemRemap %s)",
+           perftest_metax_has_mc_mem_remap() ? "yes" : "NO — MACA libgdrapi BAR will fail");
+    if (!perftest_metax_has_mc_mem_remap()) {
+        MX_LOG("nm -D $MACA_PATH/lib/libmcruntime.so | grep mcMemRemap");
+    }
     return 0;
+}
+
+int perftest_metax_has_mc_mem_remap(void)
+{
+    if (!g_loaded) {
+        return 0;
+    }
+    if (g_lib != NULL && dlsym(g_lib, "mcMemRemap") != NULL) {
+        return 1;
+    }
+    return dlsym(RTLD_DEFAULT, "mcMemRemap") != NULL;
 }
 
 void perftest_metax_loader_fini(void)

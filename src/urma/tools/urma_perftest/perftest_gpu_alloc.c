@@ -84,14 +84,16 @@ static void unmap_gpu_bar(perftest_gpu_buffer_t *buf)
 
 static int setup_cpu_flag_access(perftest_gpu_buffer_t *out)
 {
-    /* MACA libgdrapi.so.2 relocates mcMemRemap; NVIDIA gdrcopy does not.
-     * Opening it from metax_lib/LD_LIBRARY_PATH aborts the process. */
-    if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
-        GA_LOG("MetaX: skip gdrcopy BAR, 1B mcMemcpy flag fallback");
-        return alloc_cpu_flag_scratch(out);
-    }
+    /*
+     * MetaX: try MACA libgdrapi BAR first (libmcruntime already loaded
+     * RTLD_GLOBAL so mcMemRemap can resolve). RTLD_NOW on libgdrapi
+     * avoids process abort if the symbol is still missing.
+     */
     if (try_map_gpu_bar(out) == 0) {
         return 0;
+    }
+    if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
+        GA_LOG("MetaX: GDR BAR unavailable, 1B mcMemcpy flag fallback");
     }
     return alloc_cpu_flag_scratch(out);
 }
@@ -310,8 +312,8 @@ static int try_alloc_peermem(size_t size, size_t alignment,
     return 0;
 }
 
-/* Kernel MetaX acquire_mem aligns to PAGE_SIZE, not NVIDIA 64KB. */
-#define PERFTEST_METAX_SEG_ALIGN ((size_t)4096u)
+/* PAGE_SIZE for kernel MetaX pin; 64KB so MACA/NVIDIA gdr_pin GPU pages match. */
+#define PERFTEST_METAX_SEG_ALIGN ((size_t)(64u * 1024u))
 
 /* --gpu-mode=metax: MACA mcMalloc GPU VA; kernel pins via gpu_vendor=metax. */
 static int try_alloc_metax(size_t size, size_t alignment,
