@@ -39,6 +39,7 @@ typedef mcError_t (*pfn_mcMalloc)(void **devPtr, size_t size);
 typedef mcError_t (*pfn_mcFree)(void *devPtr);
 typedef mcError_t (*pfn_mcMemcpy)(void *dst, const void *src, size_t count,
                                   int kind);
+typedef mcError_t (*pfn_mcDeviceSynchronize)(void);
 
 static int               g_loaded;
 static int               g_device_set;
@@ -48,6 +49,7 @@ static pfn_mcGetDeviceCount g_mcGetDeviceCount;
 static pfn_mcMalloc      g_mcMalloc;
 static pfn_mcFree        g_mcFree;
 static pfn_mcMemcpy      g_mcMemcpy;
+static pfn_mcDeviceSynchronize g_mcDeviceSynchronize;
 
 static int path_ok(const char *p)
 {
@@ -177,6 +179,7 @@ int perftest_metax_loader_init(void)
     g_mcFree = must_sym(g_lib, "mcFree");
     g_mcMemcpy = must_sym(g_lib, "mcMemcpy");
     g_mcGetDeviceCount = dlsym(g_lib, "mcGetDeviceCount");
+    g_mcDeviceSynchronize = dlsym(g_lib, "mcDeviceSynchronize");
 
     if (g_mcSetDevice == NULL || g_mcMalloc == NULL ||
         g_mcFree == NULL || g_mcMemcpy == NULL) {
@@ -218,6 +221,7 @@ void perftest_metax_loader_fini(void)
     g_mcMalloc = NULL;
     g_mcFree = NULL;
     g_mcMemcpy = NULL;
+    g_mcDeviceSynchronize = NULL;
 }
 
 int perftest_metax_is_loaded(void)
@@ -299,6 +303,9 @@ int perftest_metax_memcpy_d2h(void *host, void *dev, size_t n)
 
     if (!g_loaded || host == NULL || dev == NULL) {
         return -1;
+    }
+    if (g_mcDeviceSynchronize != NULL) {
+        (void)g_mcDeviceSynchronize();
     }
     err = g_mcMemcpy(host, dev, n, MC_MEMCPY_DEVICE_TO_HOST);
     if (err != MC_SUCCESS) {

@@ -409,17 +409,30 @@ int perftest_gdrcopy_map(void *gpu_va, size_t size, void **out_map_raw,
     memset(&info, 0, sizeof(info));
     rc = g_get_info(g_gdr, mh, &info);
     if (rc != 0) {
-        GDR_LOG("FAIL: gdr_get_info rc=%d", rc);
-        (void)g_unmap(g_gdr, mh, map_va, size);
-        (void)g_unpin_buffer(g_gdr, mh);
-        return -1;
+        GDR_LOG("WARN: gdr_get_info rc=%d; using map_va as cpu base", rc);
+        info.va = dptr;
+        info.mapped_size = size;
+    } else if (info.mapped_size == 0) {
+        /*
+         * MACA libgdrapi has been seen to return va==dptr and mapped_size==0
+         * after a successful gdr_map. Rejecting that forced memcpy doorbells
+         * and (if memcpy D2H blocks) a silent hang.
+         */
+        GDR_LOG("WARN: mapped_size=0 va=%#llx page=%u mapped=%u wc=%u; "
+                "keep gdr_map va=%p and treat size=%zu as mapped",
+                (unsigned long long)info.va, info.page_size,
+                (unsigned)info.mapped, (unsigned)info.wc_mapping, map_va, size);
+        if (info.va == 0) {
+            info.va = dptr;
+        }
+        info.mapped_size = size;
     }
 
     if (dptr < info.va || dptr + size > info.va + info.mapped_size) {
-        GDR_LOG("FAIL: dptr=%#llx size=%zu outside mapped [%#llx,+%#llx)",
+        GDR_LOG("FAIL: dptr=%#llx size=%zu outside mapped [%#llx,+%#llx) map_va=%p",
                 (unsigned long long)dptr, size,
                 (unsigned long long)info.va,
-                (unsigned long long)info.mapped_size);
+                (unsigned long long)info.mapped_size, map_va);
         (void)g_unmap(g_gdr, mh, map_va, size);
         (void)g_unpin_buffer(g_gdr, mh);
         return -1;

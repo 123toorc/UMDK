@@ -84,9 +84,11 @@ $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
 # stderr 应有:
 #   [gdrcopy] OK: ... opened, gdr handle ready
 #   [gdrcopy] OK: dptr=... -> cpu=...
-#   [gpu-alloc] BAR map OK: ... (write_lat flags via GDR, not memcpy)
+#   [gpu-alloc] BAR map OK
+#   [write_lat] handshake write_lat_ready OK
 #   [write_lat] GPU last-byte flags path=gdr-copy
-# 每 5s 不应一直停在 waiting last-byte flag；60s 仍停着会 TIMEOUT（不再无限挂）
+# MACA 的 gdr_get_info 可能 mapped_size=0，代码会 WARN 后仍用 gdr_map，不应再 FAIL outside mapped
+# 卡在 handshake：对端必须是同一份 UMDK 的 write_lat / write_lat_gpu（先起 server，不要 -S）
 ```
 
 若仍是 `bar=d2h-fallback`（门铃还在走 mcMemcpy）：

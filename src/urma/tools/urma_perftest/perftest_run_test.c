@@ -20,6 +20,9 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <time.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 #include "urma_api.h"
 #include "urma_ubagg.h"
@@ -174,6 +177,15 @@ static int write_lat_wait_flag(perftest_gpu_buffer_t *gbuf, void *gpu_poll_va,
     double last_log = t0;
     uint64_t spins = 0;
     char b = 0;
+
+    if (expected == (char)1) {
+        (void)fprintf(stderr,
+            "[write_lat] poll last-byte expect=%d path=%s "
+            "(progress every %us, timeout %us)\n",
+            (int)expected, perftest_gpu_is_device_va(gbuf) ?
+                perftest_gpu_flag_path(gbuf) : "host",
+            PERFTEST_WRITE_LAT_FLAG_PROGRESS_S, timeout_s);
+    }
 
     if (perftest_gpu_is_device_va(gbuf)) {
 #if !PERFTEST_ENABLE_GPU_DEBUG
@@ -345,20 +357,54 @@ static int write_lat_zero_flags(perftest_context_t *ctx, perftest_config_t *cfg)
     return 0;
 }
 
+static int sock_set_timeo(int fd, unsigned sec)
+{
+    struct timeval tv;
+
+    tv.tv_sec = (time_t)sec;
+    tv.tv_usec = 0;
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+        return -1;
+    }
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static int write_lat_ready_sync(const perftest_config_t *cfg)
 {
     uint32_t i;
+    unsigned timeout_s = write_lat_flag_timeout_s();
 
     if (cfg == NULL || cfg->comm.sock_fd == NULL) {
         return -1;
     }
 
+    if (timeout_s == 0u) {
+        timeout_s = PERFTEST_WRITE_LAT_FLAG_TIMEOUT_DEF;
+    }
+
+    (void)fprintf(stderr,
+        "[write_lat] handshake write_lat_ready (peer must run the same "
+        "write_lat/write_lat_gpu binary; timeout=%us)\n", timeout_s);
+
     for (i = 0; i < cfg->pair_num; i++) {
-        if (sync_time(cfg->comm.sock_fd[i], "write_lat_ready") != 0) {
-            (void)fprintf(stderr, "Failed to sync write_lat_ready, pair:%u\n", i);
+        int fd = cfg->comm.sock_fd[i];
+
+        (void)sock_set_timeo(fd, timeout_s);
+        if (sync_time(fd, "write_lat_ready") != 0) {
+            (void)fprintf(stderr,
+                "Failed to sync write_lat_ready, pair:%u (errno=%s). "
+                "If this blocks/times out: start the server first with the "
+                "same command minus -S, same UMDK (needs write_lat_ready).\n",
+                i, strerror(errno));
+            (void)sock_set_timeo(fd, 0);
             return -1;
         }
+        (void)sock_set_timeo(fd, 0);
     }
+    (void)fprintf(stderr, "[write_lat] handshake write_lat_ready OK\n");
     return 0;
 }
 
