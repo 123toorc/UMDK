@@ -44,7 +44,8 @@ typedef struct perftest_gpu_buffer {
     size_t                         size;
     int                            dmabuf_fd;      /* >=0 only for GDR */
     uint64_t                       dmabuf_offset;
-    void                          *gpu_ptr;        /* device ptr (peermem/GDR/proxy) */
+    void                          *gpu_ptr;        /* device ptr (peermem/GDR/proxy/metax) */
+    void                          *gpu_alloc_base; /* original mcMalloc if gpu_ptr was aligned */
     void                          *cpu_flag;       /* 1B D2H/H2D fallback scratch */
     void                          *bar_map_raw;    /* gdr_map() base, or NULL */
     void                          *bar_cpu_base;   /* CPU VA for gpu_ptr, or NULL */

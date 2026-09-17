@@ -18,7 +18,7 @@ urma_perftest write_bw_gpu --use_metax=0    -d <ub_dev>
 ```
 
 - `mcSetDevice` + `mcMalloc`（`dlopen libmcruntime.so`，编译不链 MACA）
-- 长度按 4KB 向上对齐，对应内核 MetaX `PAGE_SIZE` 对齐（NVIDIA peermem 仍是 64KB）
+- 长度和 GPU VA 都按 64KB 对齐（内核 PAGE_SIZE + MACA `gdr_pin` GPU page；NVIDIA peermem 同样 64KB）
 - `is_gpu_seg=1`，内核 `metax_p2p_acquire_mem` pin
 - 没有 MACA 时 fallback `memalign`（与 peermem 无 CUDA 时相同）
 
@@ -30,7 +30,9 @@ urma_perftest write_bw_gpu --use_metax=0    -d <ub_dev>
 
 ### 环境（node3 isolate）
 
-不要 `UMDK_GDR_HOOK`、不要 NVIDIA `libcuda`/`libgdrapi`、**不要** `PERFTEST_DISABLE_GDRCOPY=1`。沐曦 `libgdrapi` **要留在** `metax_lib`（或 `$MACA_PATH/lib`）。
+不要重跑 `isolate_umdk_gpu.sh`（它会拷 NVIDIA `libgdrapi` / 打开 `UMDK_GDR_HOOK`）。手改现有 isolate：不要 `UMDK_GDR_HOOK`、不要 NVIDIA `libcuda`/`libgdrapi`、**不要** `PERFTEST_DISABLE_GDRCOPY=1`。沐曦 `libgdrapi` **要留在** `metax_lib`（或 `$MACA_PATH/lib`）。
+
+编译后只拷新的 `urma_perftest` 进 `$ISO/bin/`，不要整包 isolate 覆盖 `run.sh`。
 
 ```bash
 ISO=/home/tong/umdk_gpu_isolated
@@ -69,7 +71,7 @@ chmod +x "$ISO/run.sh"
 
 1. `dlopen(libmcruntime, RTLD_GLOBAL)`  
 2. `dlopen(MACA libgdrapi, RTLD_NOW)`——缺 `mcMemRemap` 时返回失败，**不 abort**  
-3. `gdr_pin` / `gdr_map` 映射 `mcMalloc` 指针  
+3. `mcMalloc` 多分配 64KB，注册 VA 按 GPU page 对齐后再 `gdr_pin` / `gdr_map`  
 4. 成功：`write_lat` last-byte 走 BAR 忙等（`bar=mapped`）  
 5. 失败：仍 1B `mcMemcpy`（`bar=d2h-fallback`）
 
@@ -78,9 +80,20 @@ chmod +x "$ISO/run.sh"
 ```bash
 $ISO/run.sh $ISO/bin/urma_perftest write_lat_gpu --gpu-mode=metax \
   -d udmac0d1e2 -s 4096 -n 2000 -I 0 --eid_idx 0 --ctp
-# stderr 应有: [gdrcopy] OK: ... BAR map  以及  [gpu-alloc] BAR map OK
-# 不应有: skip gdrcopy BAR / GDR BAR unavailable / mcMemRemap abort
+# stderr 应有:
+#   [gdrcopy] OK: ... opened, gdr handle ready
+#   [gdrcopy] OK: dptr=... -> cpu=...
+#   [gpu-alloc] BAR map OK: ... (write_lat flags via GDR, not memcpy)
+#   [gpu-alloc] OK: ... bar=mapped
+# 不应有: skip NVIDIA libgdrapi / GDR BAR unavailable / mcMemRemap abort / bar=d2h-fallback
 ```
+
+若仍是 `bar=d2h-fallback`（门铃还在走 mcMemcpy）：
+
+1. `nm -D $MACA/lib/libmcruntime.so | grep mcMemRemap` 必须是 `T`/`W`，不能只有 `libgdrapi` 的 `UND`
+2. SDK 的 GDR kmod 要加载，`gdr_open` 不能 FAIL
+3. `LD_LIBRARY_PATH` 里不要有 NVIDIA `libgdrapi`；`UMDK_GDR_HOOK=0`
+4. 确认新二进制：`strings $ISO/bin/urma_perftest | grep "write_lat flags via GDR"`
 
 测延迟时 `-DPERFTEST_ENABLE_GPU_DEBUG=OFF`（debug dump 会 D2H 整段 recv）。
 

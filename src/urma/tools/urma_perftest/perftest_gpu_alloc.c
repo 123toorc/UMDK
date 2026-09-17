@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <malloc.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,8 +63,8 @@ static int try_map_gpu_bar(perftest_gpu_buffer_t *out)
     out->bar_cpu_base = cpu_base;
     out->bar_map_size = out->size;
     out->bar_mh = mh.h;
-    GA_LOG("BAR map OK: gpu=%p cpu=%p size=%zu", out->gpu_ptr, cpu_base,
-           out->size);
+    GA_LOG("BAR map OK: gpu=%p cpu=%p size=%zu (write_lat flags via GDR, not memcpy)",
+           out->gpu_ptr, cpu_base, out->size);
     return 0;
 }
 
@@ -312,15 +313,22 @@ static int try_alloc_peermem(size_t size, size_t alignment,
     return 0;
 }
 
-/* PAGE_SIZE for kernel MetaX pin; 64KB so MACA/NVIDIA gdr_pin GPU pages match. */
+/* PAGE_SIZE for kernel MetaX pin; 64KB so MACA gdr_pin GPU pages match. */
 #define PERFTEST_METAX_SEG_ALIGN ((size_t)(64u * 1024u))
+
+static void *align_up_ptr(void *p, size_t align)
+{
+    return (void *)(((uintptr_t)p + (align - 1u)) & ~(uintptr_t)(align - 1u));
+}
 
 /* --gpu-mode=metax: MACA mcMalloc GPU VA; kernel pins via gpu_vendor=metax. */
 static int try_alloc_metax(size_t size, size_t alignment,
                            perftest_gpu_buffer_t *out)
 {
-    void *dptr = NULL;
+    void *raw = NULL;
+    void *aligned;
     size_t alloc_size = align_up_size(size, PERFTEST_METAX_SEG_ALIGN);
+    size_t raw_size = alloc_size + PERFTEST_METAX_SEG_ALIGN;
 
     (void)alignment;
 
@@ -336,25 +344,32 @@ static int try_alloc_metax(size_t size, size_t alignment,
         GA_LOG("FAIL: mcSetDevice(%d)", g_gpu_dev_id);
         return -1;
     }
-    if (perftest_metax_mem_alloc(alloc_size, &dptr) != 0) {
+    /*
+     * Over-allocate one GPU page so the registered VA is 64KB-aligned.
+     * gdr_pin/gdr_map typically reject unaligned device pointers and would
+     * otherwise silently fall back to 1B mcMemcpy doorbells.
+     */
+    if (perftest_metax_mem_alloc(raw_size, &raw) != 0) {
         GA_LOG("FAIL: mcMalloc");
         return -1;
     }
+    aligned = align_up_ptr(raw, PERFTEST_METAX_SEG_ALIGN);
 
     memset(out, 0, sizeof(*out));
-    out->addr = dptr;
-    out->gpu_ptr = dptr;
+    out->addr = aligned;
+    out->gpu_ptr = aligned;
+    out->gpu_alloc_base = raw;
     out->size = alloc_size;
     out->dmabuf_fd = -1;
     out->strategy = PERFTEST_GPU_ALLOC_METAX;
     if (setup_cpu_flag_access(out) != 0) {
-        (void)perftest_metax_mem_free(dptr);
+        (void)perftest_metax_mem_free(raw);
         memset(out, 0, sizeof(*out));
         return -1;
     }
 
-    GA_LOG("OK: dptr=%p req=%zu alloc=%zu device=%d bar=%s",
-           dptr, size, alloc_size, g_gpu_dev_id,
+    GA_LOG("OK: raw=%p aligned=%p req=%zu alloc=%zu device=%d bar=%s",
+           raw, aligned, size, alloc_size, g_gpu_dev_id,
            out->bar_cpu_base != NULL ? "mapped" : "d2h-fallback");
     return 0;
 }
@@ -710,7 +725,8 @@ void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf)
             }
             break;
         case PERFTEST_GPU_ALLOC_METAX:
-            (void)perftest_metax_mem_free(buf->gpu_ptr);
+            (void)perftest_metax_mem_free(buf->gpu_alloc_base != NULL ?
+                                          buf->gpu_alloc_base : buf->gpu_ptr);
             break;
         case PERFTEST_GPU_ALLOC_HOST_PROXY:
             if (perftest_cuda_is_loaded()) {
