@@ -8,8 +8,13 @@
 - 单 run 图例为 mode 名；多 run 图例为 "mode (run_030)"，参考线不加后缀
 - 输出命名: run_025_avg.png 或 run_030_031_avg.png
 - 点上不标注数值
+- 识别两种 lat 日志:
+    迭代: bytes iters t_min t_max t_median t_avg t_stdev 99% ...
+    时长(-D): bytes iters t_avg pps  （仅 t_avg，对应 -m avg；iters 常为 0）
 - 线性坐标；横坐标按 size 点位等距（标签仍为 1K/2K/...）
 - 目录有啥 mode 就画啥（不跳过 Local PCIe）
+- 自动找 server_results / client_results / 扁平目录下的 .log
+  某个 run 没数据会跳过，不中断其它 run
 - 某个 run 缺目录或没数据会跳过，不中断其它 run
 - 可选叠加参考线: Local PCIe（gdr_copy_to_mapping）；若任一目录已有同名则不再重复加
 - 自动探测中文字体，避免图例中文乱码
@@ -69,6 +74,15 @@ LOCAL_PCIE_LAT_US = {
 
 DEV_FLAG_RE = re.compile(r'(?:-d|--dev)\s+(\S+)')
 DEV_BANNER_RE = re.compile(r'Device name\s*:\s*(\S+)', re.IGNORECASE)
+
+_SKIP_PATH_PARTS = {
+    '.', 'server_results', 'client_results',
+    'lat', 'bw', 'write_lat', 'write_bw', 'lat_gpu', 'bw_gpu',
+    'read_lat', 'read_bw', 'send_lat', 'send_bw',
+    'write_lat_gpu', 'read_lat_gpu', 'write_bw_gpu', 'read_bw_gpu',
+}
+_BW_PATH_PARTS = {'bw', 'write_bw', 'bw_gpu', 'read_bw', 'send_bw', 'write_bw_gpu', 'read_bw_gpu'}
+_LOG_EXTS = ('.log', '.txt', '.out')
 
 
 def setup_chinese_font():
@@ -190,6 +204,32 @@ def parse_dev_from_log(lines):
     return None
 
 
+def _looks_like_bw_log(lines):
+    text = ''.join(lines)
+    return ('BW average' in text) or ('BW peak' in text) or ('Bandwidth Test' in text)
+
+
+def _looks_like_duration_lat(lines):
+    text = ''.join(lines)
+    return ('t_avg[us]' in text and 'pps' in text) or ('t_avg[usec]' in text and 'pps' in text)
+
+
+def infer_mode(dirpath, run_dir):
+    rel = os.path.relpath(dirpath, run_dir)
+    parts = [p for p in rel.split(os.sep) if p not in _SKIP_PATH_PARTS]
+    if parts:
+        return parts[-1]
+    return os.path.basename(os.path.normpath(run_dir))
+
+
+def _path_is_bw_dir(dirpath):
+    parts = set(dirpath.split(os.sep))
+    return bool(parts & _BW_PATH_PARTS) and not any(
+        p in parts for p in ('lat', 'write_lat', 'read_lat', 'send_lat',
+                             'lat_gpu', 'write_lat_gpu', 'read_lat_gpu')
+    )
+
+
 def parse_lat_from_log(filepath, metric='avg', verbose=False):
     try:
         with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
@@ -199,23 +239,53 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
             print(f"  [ERROR] read {filepath}: {e}")
         return None
 
+    if _looks_like_bw_log(lines):
+        if verbose:
+            print(f"  skip BW log: {filepath}")
+        return None
+
     dev = parse_dev_from_log(lines)
     idx = LAT_METRIC_MAP.get(metric, 5)
+    duration = _looks_like_duration_lat(lines)
 
     for line in reversed(lines):
         stripped = line.lstrip()
         if not stripped or not stripped[0].isdigit():
             continue
         parts = stripped.split()
-        if len(parts) < 11:
+        if len(parts) < 4:
             continue
         try:
             bytes_val = int(parts[0])
-            if idx >= len(parts):
+        except ValueError:
+            continue
+
+        # -D 时长模式: bytes  iterations  t_avg[us]  pps  (iters 常为 0)
+        if duration or len(parts) == 4:
+            if metric != 'avg':
                 if verbose:
-                    print(f"  [WARN] metric index {idx} out of range in {filepath}")
+                    print(f"  [WARN] duration log only has t_avg, skip metric={metric}: {filepath}")
                 return None
-            lat_val = float(parts[idx])
+            try:
+                lat_val = float(parts[2])
+            except ValueError:
+                continue
+            return {
+                'bytes': bytes_val,
+                'lat_val': lat_val,
+                'dev': dev,
+            }
+
+        # 迭代模式: bytes iters t_min t_max t_median t_avg t_stdev 99 99.9 99.99 99.999
+        if len(parts) < 8:
+            continue
+        use_idx = idx if idx < len(parts) else 5
+        if use_idx >= len(parts):
+            if verbose:
+                print(f"  [WARN] metric index {idx} out of range in {filepath}")
+            return None
+        try:
+            lat_val = float(parts[use_idx])
             return {
                 'bytes': bytes_val,
                 'lat_val': lat_val,
@@ -228,58 +298,64 @@ def parse_lat_from_log(filepath, metric='avg', verbose=False):
 
 def collect_data(run_dir, result_type='server', metric='avg', run_tag=None, verbose=False):
     data = []
+    n_logs = 0
     if run_tag is None:
         run_tag = os.path.basename(os.path.normpath(run_dir))
 
+    has_server = os.path.isdir(os.path.join(run_dir, 'server_results'))
+    has_client = os.path.isdir(os.path.join(run_dir, 'client_results'))
+
     for dirpath, _, filenames in os.walk(run_dir):
-        if result_type == 'server' and 'server_results' not in dirpath:
-            continue
-        if result_type == 'client' and 'client_results' not in dirpath:
-            continue
-        if result_type is None and (
-            'server_results' not in dirpath and 'client_results' not in dirpath
-        ):
+        if _path_is_bw_dir(dirpath):
             continue
 
-        parts = dirpath.split(os.sep)
-        try:
-            if 'server_results' in parts:
-                idx = parts.index('server_results')
-            elif 'client_results' in parts:
-                idx = parts.index('client_results')
-            else:
+        if result_type == 'server':
+            if has_server and 'server_results' not in dirpath.split(os.sep):
                 continue
-            if len(parts) <= idx + 2:
+            if (not has_server) and has_client:
                 continue
-            test_type = parts[idx + 1]
-            mode = parts[idx + 2]
-        except ValueError:
-            continue
+        elif result_type == 'client':
+            if has_client and 'client_results' not in dirpath.split(os.sep):
+                continue
+            if (not has_client) and has_server:
+                continue
 
-        if test_type != 'lat':
-            continue
-
+        mode = infer_mode(dirpath, run_dir)
         for fname in filenames:
-            if not fname.endswith('.log'):
+            low = fname.lower()
+            if not low.endswith(_LOG_EXTS):
                 continue
             filepath = os.path.join(dirpath, fname)
+            n_logs += 1
             if verbose:
                 print(f"  Processing: {filepath}")
             result = parse_lat_from_log(filepath, metric, verbose)
             if not result:
                 if verbose:
-                    print(f"  No data in {filepath}")
+                    print(f"  No lat data in {filepath}")
                 continue
 
+            series_mode = mode
+            if mode == run_tag:
+                stem = re.sub(r'[_-]?\d+$', '', os.path.splitext(fname)[0])
+                if stem:
+                    series_mode = stem
+
             data.append({
-                'series': mode,
-                'mode': mode,
+                'series': series_mode,
+                'mode': series_mode,
                 'bytes': result['bytes'],
                 'lat_val': result['lat_val'],
                 'run': run_tag,
                 'dev': result['dev'],
                 'log': filepath,
             })
+
+    if not data:
+        print(f"  [{run_tag}] scanned {n_logs} log file(s), parsed 0  "
+              f"(server_results={has_server} client_results={has_client})")
+    elif verbose:
+        print(f"  [{run_tag}] scanned {n_logs} log file(s), parsed {len(data)}")
     return pd.DataFrame(data)
 
 
@@ -384,6 +460,11 @@ def collect_runs(runs_dir, parsed_ids, result_type, metric, verbose):
         df = collect_data(
             run_dir, result_type, metric, run_tag=tag, verbose=verbose
         )
+        if df.empty and result_type == 'server':
+            print(f"  [{tag}] retry client_results")
+            df = collect_data(
+                run_dir, 'client', metric, run_tag=tag, verbose=verbose
+            )
         if df.empty:
             empty.append(tag)
             print(f"WARNING: 没有解析到 lat 数据: {tag}。加 -v 看路径。跳过")
@@ -417,7 +498,8 @@ def main():
                         help=f'runs 根目录 (default: {default_runs_dir})')
     parser.add_argument('-o', '--output', default='plots/one_run_lat',
                         help='output dir (default: plots/one_run_lat)')
-    parser.add_argument('-t', '--type', choices=['server', 'client'], default='server')
+    parser.add_argument('-t', '--type', choices=['server', 'client'], default='server',
+                        help='优先读 server_results；没有数据会自动再试 client_results')
     parser.add_argument(
         '-m', '--metric',
         choices=['avg', 'min', 'max', 'median', '99', '99.9', '99.99', '99.999'],
