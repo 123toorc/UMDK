@@ -56,5 +56,6 @@ echo
 echo "[done]"
 echo "  insmod hbm_peek.ko                      # 只有 -m cpu 需要"
 echo "  ./udma_order_test -m neg                # 先验证检测器有效"
-echo "  ./udma_order_test -m gpu                # 正式测：GPU 算子校验"
+echo "  ./udma_order_test -m gpu                # 正式测：GPU 算子校验整个区域"
+echo "  ./udma_order_test -m gpu -q 8           # 流水线：8 个 WR 同时在飞"
 echo "  ./udma_order_test -m cpu                # 对照：CPU 读校验"
