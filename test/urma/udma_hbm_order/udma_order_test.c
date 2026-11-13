@@ -48,6 +48,9 @@
 #define WAIT_TIMEOUT_NS 2000000000ULL /* 等 flag / CQE 超时 2s */
 #define MAX_DETAIL 16
 #define NBUCKET 6
+#define NRD 6
+#define RD_BASE_SAMPLES 2000
+#define PROGRESS_EVERY 1000
 
 enum mode { M_FLAG, M_CQE, M_NEG_FIRST, M_NEG_ORDER, M_BLAST };
 static const char *mode_name[] = { "flag", "cqe", "neg-first", "neg-order", "blast" };
@@ -81,6 +84,7 @@ struct ctx {
 	int peek_fd;
 	volatile uint64_t *win;  /* HBM 窗口的 CPU 映射 */
 	uint64_t win_hbm_off;    /* 窗口在 HBM 缓冲区内的偏移 = S - W */
+	uint64_t rd_base_ns;     /* 无 UDMA 流量时 BAR 读的最短延迟 */
 };
 
 struct stats {
@@ -91,6 +95,14 @@ struct stats {
 	uint64_t max_ns;
 	uint64_t wait_ns_sum;    /* 从发出到 CPU 看到信号的时间 */
 	int detail;
+
+	/*
+	 * 看到信号后第一次 BAR 读的延迟。PCIe 规定读不能越过前面的 posted 写，
+	 * 所以数据还在飞时，这次读会被排在写后面，延迟明显高于空闲基线。
+	 * 读回来的值因此总是正确的 —— 延迟才是真正的探针。
+	 */
+	uint64_t rd_n, rd_sum, rd_min, rd_max;
+	uint64_t rd_bucket[NRD];
 };
 
 /* ---------------- 计时 ---------------- */
@@ -141,6 +153,49 @@ static uint64_t g_hz;
 static inline uint64_t t2ns(uint64_t t)
 {
 	return (uint64_t)((__uint128_t)t * 1000000000ULL / g_hz);
+}
+
+/*
+ * 计时自检：读延迟只有几百纳秒，必须先确认计数器配得上这个量级。
+ *   - 打印频率与由此得到的单 tick 分辨率
+ *   - 背靠背读两次计数器，得到测量本身的开销（结果的下限）
+ *   - 与 CLOCK_MONOTONIC 对 100ms 做一次比对，确认频率没写错
+ * 通用计时器是固定频率的系统计数器，不随 CPU 调频变化。
+ */
+static int timer_selfcheck(void)
+{
+	struct timespec a, b, req = { 0, 100000000L };
+	uint64_t t0, t1, ov = ~0ULL, ref_ns, our_ns;
+	double err;
+
+	printf("[time] cntfrq=%" PRIu64 " Hz -> 分辨率 %.1f ns/tick\n", g_hz, 1e9 / (double)g_hz);
+	for (int k = 0; k < 10000; k++) {
+		uint64_t x = ticks(), d;
+
+		d = ticks() - x;
+		if (d < ov)
+			ov = d;
+	}
+	printf("[time] 计时开销 %" PRIu64 " ns（测量下限）\n", t2ns(ov));
+
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	t0 = ticks();
+	nanosleep(&req, NULL);
+	t1 = ticks();
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	ref_ns = (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ULL + (b.tv_nsec - a.tv_nsec);
+	our_ns = t2ns(t1 - t0);
+	err = 100.0 * ((double)our_ns - (double)ref_ns) / (double)ref_ns;
+	printf("[time] 对 100ms 比对 CLOCK_MONOTONIC：本计数器 %" PRIu64 "ns vs %" PRIu64
+	       "ns，偏差 %.3f%%\n", our_ns, ref_ns, err);
+	if (err > 1.0 || err < -1.0) {
+		fprintf(stderr, "[time] FAIL：计数器频率不可信，读延迟数据没有意义\n");
+		return -1;
+	}
+	if (t2ns(1) > 100)
+		fprintf(stderr, "[time] 注意：单 tick %" PRIu64 "ns，对几百纳秒的读延迟偏粗\n",
+			t2ns(1));
+	return 0;
 }
 
 /* ---------------- MACA ---------------- */
@@ -602,37 +657,64 @@ static void record(struct stats *st, uint64_t i, uint64_t off, uint64_t want, ui
 	       i, off, want, first, what, ok ? "OK" : "NEVER", ns, reads);
 }
 
-/* 读一个字；若不对，持续读直到正确或超时。返回是否第一次就正确。 */
-static int check_word(struct ctx *c, const struct opts *o, struct stats *st, uint64_t i,
-		      uint32_t slot, uint64_t woff)
+static void record_rd(struct stats *st, uint64_t ns)
 {
-	uint64_t want = expect_word(slot, c->win_hbm_off + woff);
-	volatile uint64_t *p = c->win + woff / 8;
-	uint64_t first = *p, v = first, t0, reads = 1;
-	int ok;
+	static const uint64_t lim[NRD - 1] = { 1000, 2000, 5000, 20000, 100000 };
+	int b;
 
-	if (first == want)
-		return 1;
-	t0 = ticks();
+	st->rd_n++;
+	st->rd_sum += ns;
+	if (!st->rd_min || ns < st->rd_min)
+		st->rd_min = ns;
+	if (ns > st->rd_max)
+		st->rd_max = ns;
+	for (b = 0; b < NRD - 1 && ns >= lim[b]; b++)
+		;
+	st->rd_bucket[b]++;
+}
+
+/* first 已读过且不正确：继续读到正确或超时，记录旧值持续了多久。 */
+static void resolve_word(struct ctx *c, const struct opts *o, struct stats *st, uint64_t i,
+			 uint32_t slot, uint64_t woff, uint64_t want, uint64_t first)
+{
+	volatile uint64_t *p = c->win + woff / 8;
+	uint64_t v, t0 = ticks(), reads = 1;
+
 	do {
 		v = *p;
 		reads++;
 	} while (v != want && t2ns(ticks() - t0) < STALE_TIMEOUT_NS);
-	ok = (v == want);
-	record(st, i, c->win_hbm_off + woff, want, first, o->slots, t2ns(ticks() - t0), ok, reads);
-	return 0;
+	record(st, i, c->win_hbm_off + woff, want, first, o->slots, t2ns(ticks() - t0), v == want,
+	       reads);
+}
+
+static void check_word(struct ctx *c, const struct opts *o, struct stats *st, uint64_t i,
+		       uint32_t slot, uint64_t woff)
+{
+	uint64_t want = expect_word(slot, c->win_hbm_off + woff);
+	uint64_t first = c->win[woff / 8];
+
+	if (first != want)
+		resolve_word(c, o, st, i, slot, woff, want, first);
 }
 
 static void check_window(struct ctx *c, const struct opts *o, struct stats *st, uint64_t i,
 			 uint32_t slot)
 {
-	int bad = 0;
+	uint64_t woff = o->win - 8;
+	uint64_t want = expect_word(slot, c->win_hbm_off + woff);
+	uint64_t t0, first;
 
+	/* 尾部最晚落地，而且这是看到信号后的第一次读 —— 给它单独计时。 */
 	rmb_ld();
-	bad |= !check_word(c, o, st, i, slot, o->win - 8);
+	t0 = ticks();
+	first = c->win[woff / 8];
+	record_rd(st, t2ns(ticks() - t0));
+	if (first != want)
+		resolve_word(c, o, st, i, slot, woff, want, first);
+
 	for (uint64_t off = 0; off < o->win; off += PG)
-		bad |= !check_word(c, o, st, i, slot, off);
-	(void)bad;
+		check_word(c, o, st, i, slot, off);
 	st->checked++;
 }
 
@@ -657,6 +739,25 @@ static int calibrate(struct ctx *c, const struct opts *o)
 		}
 	}
 	printf("[cal ] PASS：窗口 PA 正确\n");
+
+	/* 没有 UDMA 流量时的 BAR 读延迟，作为“数据已落地”的参照。 */
+	{
+		volatile uint64_t *tail = c->win + (o->win - 8) / 8;
+		uint64_t min = ~0ULL, sum = 0;
+
+		for (int k = 0; k < RD_BASE_SAMPLES; k++) {
+			uint64_t t0 = ticks(), ns;
+
+			(void)*tail;
+			ns = t2ns(ticks() - t0);
+			sum += ns;
+			if (ns < min)
+				min = ns;
+		}
+		c->rd_base_ns = min;
+		printf("[base] 空闲 BAR 读延迟 min=%" PRIu64 "ns avg=%" PRIu64 "ns（无 UDMA 流量）\n",
+		       min, sum / RD_BASE_SAMPLES);
+	}
 	return 0;
 }
 
@@ -664,6 +765,7 @@ static int run(struct ctx *c, const struct opts *o)
 {
 	struct stats st;
 	uint64_t t_start = ticks();
+	uint64_t avg_wait;
 
 	memset(&st, 0, sizeof(st));
 	if (o->mode != M_BLAST && calibrate(c, o) != 0)
@@ -707,15 +809,23 @@ static int run(struct ctx *c, const struct opts *o)
 		if (o->mode != M_CQE && o->mode != M_BLAST && wait_cqe(c) != 0)
 			return -1;
 
-		if ((i + 1) % 100000 == 0)
-			printf("[prog] %" PRIu64 "/%" PRIu64 " stale=%" PRIu64 "\n", i + 1, o->iters,
-			       st.stale);
+		if ((i + 1) % PROGRESS_EVERY == 0) {
+			printf("\r[prog] %" PRIu64 "/%" PRIu64 "  stale=%" PRIu64
+			       "  first-read avg=%" PRIu64 "ns   ", i + 1, o->iters, st.stale,
+			       st.rd_n ? st.rd_sum / st.rd_n : 0);
+			fflush(stdout);
+		}
 	}
 
-	printf("\n========== result: mode=%s size=0x%" PRIx64 " win=0x%" PRIx64 " iters=%" PRIu64
+	avg_wait = o->iters ? st.wait_ns_sum / o->iters : 0;
+	printf("\n\n========== result: mode=%s size=0x%" PRIx64 " win=0x%" PRIx64 " iters=%" PRIu64
 	       " ==========\n", mode_name[o->mode], o->size, o->win, o->iters);
 	printf("elapsed           %.3f s, avg signal wait %" PRIu64 " ns\n",
-	       t2ns(ticks() - t_start) / 1e9, o->iters ? st.wait_ns_sum / o->iters : 0);
+	       t2ns(ticks() - t_start) / 1e9, avg_wait);
+	if (avg_wait)
+		printf("implied rate      %.1f GB/s  <- 对比 lspci LnkSta 的链路能力；\n"
+		       "                  超过链路能力说明 flag/CQE 可见时数据还没传完\n",
+		       (double)o->size / avg_wait);
 	if (o->mode == M_BLAST)
 		return 0;
 	printf("checked iters     %" PRIu64 "\n", st.checked);
@@ -725,8 +835,17 @@ static int run(struct ctx *c, const struct opts *o)
 	       " | <1ms %" PRIu64 " | <100ms %" PRIu64 " | never %" PRIu64 "\n",
 	       st.bucket[0], st.bucket[1], st.bucket[2], st.bucket[3], st.bucket[4], st.bucket[5]);
 	printf("max stale         %" PRIu64 " ns\n", st.max_ns);
+	printf("first-read lat    base=%" PRIu64 "ns  min=%" PRIu64 " avg=%" PRIu64 " max=%" PRIu64
+	       " ns\n", c->rd_base_ns, st.rd_min, st.rd_n ? st.rd_sum / st.rd_n : 0, st.rd_max);
+	printf("first-read dist   <1us %" PRIu64 " | <2us %" PRIu64 " | <5us %" PRIu64
+	       " | <20us %" PRIu64 " | <100us %" PRIu64 " | >=100us %" PRIu64 "\n",
+	       st.rd_bucket[0], st.rd_bucket[1], st.rd_bucket[2], st.rd_bucket[3], st.rd_bucket[4],
+	       st.rd_bucket[5]);
+	printf("                  读回的值总是正确不代表保序：PCIe 不许读越过前面的 posted 写，\n"
+	       "                  数据仍在飞时这次读会被排在写后面。first-read 明显高于 base\n"
+	       "                  就说明信号可见时数据还没落地，只是 CPU 的读把它推了过去。\n");
 	printf("verdict           %s\n",
-	       st.stale ? "ORDER VIOLATION OBSERVED" : "no violation observed");
+	       st.stale ? "ORDER VIOLATION OBSERVED" : "no stale value seen (see first-read lat)");
 	return 0;
 }
 
@@ -795,6 +914,8 @@ int main(int argc, char **argv)
 	       PRIx64 " iters=%" PRIu64 " ===\n", mode_name[o.mode], o.dev, o.eid, o.gpu, o.size,
 	       o.slots, o.win, o.iters);
 
+	if (timer_selfcheck() != 0)
+		return 1;
 	if (load_maca() != 0 || setup(&c, &o) != 0)
 		goto out;
 	if (o.mode != M_BLAST && open_window(&c, &o) != 0)
