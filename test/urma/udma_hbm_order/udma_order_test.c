@@ -64,6 +64,7 @@ struct opts {
 	uint32_t slots;
 	uint64_t win;
 	uint64_t base_pa;
+	uint64_t delay_ns; /* 看到信号后、第一次读之前空转这么久 */
 	enum mode mode;
 };
 
@@ -803,6 +804,18 @@ static int run(struct ctx *c, const struct opts *o)
 		}
 		st.wait_ns_sum += t2ns(ticks() - t0);
 
+		/*
+		 * -D 扫描用：信号可见后先空转 D 纳秒再读。不碰 BAR，
+		 * 所以这段时间里不会把在飞的写推下去。first-read 延迟随 D 增大
+		 * 回落到 base 的那个 D，就是信号早于数据落地的真实提前量。
+		 */
+		if (o->delay_ns) {
+			uint64_t td = ticks();
+
+			while (t2ns(ticks() - td) < o->delay_ns)
+				;
+		}
+
 		if (o->mode != M_BLAST)
 			check_window(c, o, &st, i, slot);
 
@@ -836,14 +849,16 @@ static int run(struct ctx *c, const struct opts *o)
 	       st.bucket[0], st.bucket[1], st.bucket[2], st.bucket[3], st.bucket[4], st.bucket[5]);
 	printf("max stale         %" PRIu64 " ns\n", st.max_ns);
 	printf("first-read lat    base=%" PRIu64 "ns  min=%" PRIu64 " avg=%" PRIu64 " max=%" PRIu64
-	       " ns\n", c->rd_base_ns, st.rd_min, st.rd_n ? st.rd_sum / st.rd_n : 0, st.rd_max);
+	       " ns  (delay D=%" PRIu64 "ns)\n", c->rd_base_ns, st.rd_min,
+	       st.rd_n ? st.rd_sum / st.rd_n : 0, st.rd_max, o->delay_ns);
 	printf("first-read dist   <1us %" PRIu64 " | <2us %" PRIu64 " | <5us %" PRIu64
 	       " | <20us %" PRIu64 " | <100us %" PRIu64 " | >=100us %" PRIu64 "\n",
 	       st.rd_bucket[0], st.rd_bucket[1], st.rd_bucket[2], st.rd_bucket[3], st.rd_bucket[4],
 	       st.rd_bucket[5]);
 	printf("                  读回的值总是正确不代表保序：PCIe 不许读越过前面的 posted 写，\n"
 	       "                  数据仍在飞时这次读会被排在写后面。first-read 明显高于 base\n"
-	       "                  就说明信号可见时数据还没落地，只是 CPU 的读把它推了过去。\n");
+	       "                  就说明信号可见时数据还没落地，只是 CPU 的读把它推了过去。\n"
+	       "                  用 -D 扫描：latency 回落到 base 的那个 D 即真实提前量。\n");
 	printf("verdict           %s\n",
 	       st.stale ? "ORDER VIOLATION OBSERVED" : "no stale value seen (see first-read lat)");
 	return 0;
@@ -854,10 +869,12 @@ static int run(struct ctx *c, const struct opts *o)
 static void usage(const char *p)
 {
 	printf("usage: %s [-d dev] [-e eid] [-g gpu] [-s size] [-n iters] [-k slots]\n"
-	       "          [-w win] [-p base_pa] [-m flag|cqe|neg-first|neg-order|blast]\n"
+	       "          [-w win] [-p base_pa] [-D delay_ns]\n"
+	       "          [-m flag|cqe|neg-first|neg-order|blast]\n"
 	       "  -s  每轮数据大小，4K 整数倍（默认 1M）\n"
 	       "  -w  检查窗口 = HBM 缓冲区最后 W 字节，4K 整数倍（默认 4K）\n"
-	       "  -p  HBM 缓冲区起始 PA；默认从 dmesg 的 GPU-TRACE 自动识别\n", p);
+	       "  -p  HBM 缓冲区起始 PA；默认从 dmesg 的 GPU-TRACE 自动识别\n"
+	       "  -D  看到信号后空转多少纳秒再读，用来扫出数据真实落地的提前量\n", p);
 }
 
 static int parse(int argc, char **argv, struct opts *o)
@@ -870,7 +887,7 @@ static int parse(int argc, char **argv, struct opts *o)
 	o->slots = 16;
 	o->win = PG;
 	o->mode = M_FLAG;
-	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:p:m:h")) != -1) {
+	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:p:D:m:h")) != -1) {
 		switch (ch) {
 		case 'd': o->dev = optarg; break;
 		case 'e': o->eid = (uint32_t)strtoul(optarg, NULL, 0); break;
@@ -880,6 +897,7 @@ static int parse(int argc, char **argv, struct opts *o)
 		case 'k': o->slots = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 'w': o->win = strtoull(optarg, NULL, 0); break;
 		case 'p': o->base_pa = strtoull(optarg, NULL, 0); break;
+		case 'D': o->delay_ns = strtoull(optarg, NULL, 0); break;
 		case 'm':
 			for (o->mode = 0; o->mode <= M_BLAST; o->mode++)
 				if (!strcmp(optarg, mode_name[o->mode]))
