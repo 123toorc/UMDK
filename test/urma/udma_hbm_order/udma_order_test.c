@@ -186,10 +186,11 @@ static void fill_src(struct ctx *c, const struct opts *o)
 
 /* ---------------- URMA 建立（一次性） ---------------- */
 
-static urma_target_seg_t *reg_seg(struct ctx *c, void *va, uint64_t len, int gpu,
-				  urma_token_id_t *tid)
+static urma_target_seg_t *reg_seg(struct ctx *c, const char *what, void *va, uint64_t len,
+				  int gpu, urma_token_id_t *tid)
 {
 	urma_seg_cfg_t cfg;
+	urma_target_seg_t *s;
 
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.va = (uint64_t)(uintptr_t)va;
@@ -202,7 +203,22 @@ static urma_target_seg_t *reg_seg(struct ctx *c, void *va, uint64_t len, int gpu
 		cfg.flag.bs.token_id_valid = URMA_TOKEN_ID_VALID;
 	}
 	cfg.is_gpu_seg = gpu ? 1 : 0;
-	return urma_register_seg(c->uctx, &cfg);
+
+	errno = 0;
+	s = urma_register_seg(c->uctx, &cfg);
+	if (!s) {
+		fprintf(stderr, "register_seg(%s) failed: va=%p len=0x%" PRIx64
+			" is_gpu_seg=%u errno=%d (%s)\n",
+			what, va, len, cfg.is_gpu_seg, errno, strerror(errno));
+		if (gpu)
+			fprintf(stderr,
+				"  GPU seg 失败请按顺序检查：\n"
+				"    dmesg | tail -40                         # udma 的具体报错\n"
+				"    lsmod | grep -E 'udma|metax'             # 需要 udma_metax_p2p_bridge\n"
+				"    cat /sys/module/udma/parameters/gpu_vendor   # 应为 metax 或 auto\n"
+				"    strings $I/lib/liburma.so | grep -c is_gpu_seg  # 0 = liburma 版本过旧\n");
+	}
+	return s;
 }
 
 static urma_target_seg_t *import_self(struct ctx *c, urma_target_seg_t *s)
@@ -306,14 +322,11 @@ static int setup(struct ctx *c, const struct opts *o)
 		fprintf(stderr, "urma_alloc_token_id failed\n");
 		return -1;
 	}
-	c->src_seg = reg_seg(c, c->src, (uint64_t)o->slots * o->size, 0, NULL);
-	c->flag_seg = reg_seg(c, c->flag, PG, 0, NULL);
-	c->hbm_seg = reg_seg(c, c->hbm, o->size, 1, c->hbm_tid);
-	if (!c->src_seg || !c->flag_seg || !c->hbm_seg) {
-		fprintf(stderr, "register_seg failed src=%p flag=%p hbm=%p (GPU seg 需 udma gpu_vendor=metax)\n",
-			(void *)c->src_seg, (void *)c->flag_seg, (void *)c->hbm_seg);
+	c->src_seg = reg_seg(c, "src/DDR", c->src, (uint64_t)o->slots * o->size, 0, NULL);
+	c->flag_seg = reg_seg(c, "flag/DDR", c->flag, PG, 0, NULL);
+	c->hbm_seg = reg_seg(c, "hbm/GPU", c->hbm, o->size, 1, c->hbm_tid);
+	if (!c->src_seg || !c->flag_seg || !c->hbm_seg)
 		return -1;
-	}
 	c->flag_tseg = import_self(c, c->flag_seg);
 	c->hbm_tseg = import_self(c, c->hbm_seg);
 	if (!c->flag_tseg || !c->hbm_tseg) {
