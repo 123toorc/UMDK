@@ -4,6 +4,10 @@
  *   [CTRL_CMD]     host 写本轮序号 (>=1) 即敲门铃；CTRL_STOP 表示退出
  *   [CTRL_SLOT]    本轮期望的 slot
  *   [CTRL_REGION]  本轮要校验的 HBM 区域号（流水线深度 Q 时有 Q 个区域）
+ *   [CTRL_SEEN]    block 0 看到门铃、开始读 HBM 之前回写的 cmd，用来量门铃延迟
+ *
+ * host 写的字段和 GPU 写的字段分在不同的 64B cache line：host 做 cache
+ * clean 时不会把 GPU 刚写的值盖掉。
  *
  * 每个 block 一条回执记录，位于 CTRL_BLK_BASE + b * CTRL_BLK_STRIDE：
  *   [BLK_DONE] 处理完的 cmd，必须最后写
@@ -21,7 +25,9 @@
 #define CTRL_REGION 2
 #define CTRL_STOP 0xFFFFFFFFu
 
-#define CTRL_BLK_BASE 16
+#define CTRL_SEEN 16
+
+#define CTRL_BLK_BASE 32
 #define CTRL_BLK_STRIDE 8
 #define BLK_DONE 0
 #define BLK_BAD 1

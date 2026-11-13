@@ -90,6 +90,7 @@ struct opts {
 	uint64_t base_pa;
 	uint64_t delay_ns; /* 看到信号后、第一次读之前空转这么久 */
 	int order;         /* 数据 WR 的 place_order：0 无序 1 松序 2 强序 */
+	int cmo;           /* 门铃/回执的 cache line 每次都做 clean+invalidate */
 	enum mode mode;
 };
 
@@ -114,6 +115,7 @@ struct ctx {
 
 	volatile uint32_t *ctrl; /* pinned host 内存，host 与 GPU 算子共用 */
 	void *dctrl;             /* ctrl 的 GPU 侧地址 */
+	int cmo;
 };
 
 struct stats {
@@ -136,6 +138,8 @@ struct stats {
 	/* GPU 算子：报错的轮数，以及从敲门铃到拿到回执的耗时 */
 	uint64_t gpu_rounds, gpu_bad_rounds, gpu_bad_words;
 	uint64_t gpu_lat_sum, gpu_lat_max;
+	uint64_t seen_sum, seen_min, seen_max; /* 敲门铃 -> host 看到 block 0 的 SEEN */
+	uint64_t seen_bucket[NRD];
 
 	uint64_t cqe_ooo;        /* CQE 的 user_ctx 与预期的 WR 序号不符 */
 };
@@ -163,6 +167,13 @@ static inline void rmb_ld(void)
 {
 	__asm__ volatile("dmb ld" ::: "memory");
 }
+
+/* 把这条 cache line 写回内存并作废，EL0 可用（Linux 置了 SCTLR_EL1.UCI）。 */
+static inline void cmo_line(const volatile void *p)
+{
+	__asm__ volatile("dc civac, %0\n\tdsb sy" ::"r"(p) : "memory");
+}
+#define HAVE_CMO 1
 #else
 static inline uint64_t ticks(void)
 {
@@ -181,6 +192,12 @@ static inline void rmb_ld(void)
 {
 	__atomic_thread_fence(__ATOMIC_ACQUIRE);
 }
+
+static inline void cmo_line(const volatile void *p)
+{
+	(void)p;
+}
+#define HAVE_CMO 0
 #endif
 
 static uint64_t g_hz;
@@ -478,6 +495,8 @@ static void stop_gpu_checker(struct ctx *c)
 		return;
 	c->ctrl[CTRL_CMD] = CTRL_STOP;
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (c->cmo)
+		cmo_line(&c->ctrl[CTRL_CMD]);
 	(void)gpu_checker_join();
 	if (mc_host_unregister)
 		(void)mc_host_unregister((void *)c->ctrl);
@@ -699,20 +718,49 @@ static int wait_cqe(struct ctx *c, struct stats *st, uint64_t want)
 static int gpu_check_round(struct ctx *c, struct stats *st, uint64_t i, uint32_t slot,
 			   uint32_t region)
 {
+	static const uint64_t lim[NRD - 1] = { 1000, 2000, 5000, 20000, 100000 };
 	uint32_t cmd = (uint32_t)(i + 1);
-	uint64_t t0, lat, bad = 0;
-	int first = -1;
+	uint64_t t0, lat, seen, bad = 0;
+	int first = -1, sb;
 
 	c->ctrl[CTRL_SLOT] = slot;
 	c->ctrl[CTRL_REGION] = region;
 	__atomic_thread_fence(__ATOMIC_RELEASE);
 	t0 = ticks();
 	__atomic_store_n(&c->ctrl[CTRL_CMD], cmd, __ATOMIC_RELEASE);
+	if (c->cmo)
+		cmo_line(&c->ctrl[CTRL_CMD]);
+
+	/* 门铃延迟：只到 block 0 开始读 HBM 为止，这才是 CQE 之后的盲区。 */
+	for (;;) {
+		if (c->cmo)
+			cmo_line(&c->ctrl[CTRL_SEEN]);
+		if (__atomic_load_n(&c->ctrl[CTRL_SEEN], __ATOMIC_ACQUIRE) == cmd)
+			break;
+		if (t2ns(ticks() - t0) > WAIT_TIMEOUT_NS) {
+			fprintf(stderr, "GPU checker never saw doorbell iter=%" PRIu64 " seen=%u\n", i,
+				c->ctrl[CTRL_SEEN]);
+			return -1;
+		}
+	}
+	seen = t2ns(ticks() - t0);
+	st->seen_sum += seen;
+	if (!st->seen_min || seen < st->seen_min)
+		st->seen_min = seen;
+	if (seen > st->seen_max)
+		st->seen_max = seen;
+	for (sb = 0; sb < NRD - 1 && seen >= lim[sb]; sb++)
+		;
+	st->seen_bucket[sb]++;
 
 	for (int b = 0; b < CHECK_BLOCKS; b++) {
 		volatile uint32_t *blk = c->ctrl + CTRL_BLK_BASE + b * CTRL_BLK_STRIDE;
 
-		while (__atomic_load_n(&blk[BLK_DONE], __ATOMIC_ACQUIRE) != cmd) {
+		for (;;) {
+			if (c->cmo)
+				cmo_line(blk);
+			if (__atomic_load_n(&blk[BLK_DONE], __ATOMIC_ACQUIRE) == cmd)
+				break;
 			if (t2ns(ticks() - t0) > WAIT_TIMEOUT_NS) {
 				fprintf(stderr, "GPU checker timeout iter=%" PRIu64 " block=%d done=%u\n",
 					i, b, blk[BLK_DONE]);
@@ -986,6 +1034,16 @@ static int run(struct ctx *c, const struct opts *o)
 		printf("gpu check lat     avg=%" PRIu64 " max=%" PRIu64 " ns  (delay D=%" PRIu64
 		       "ns)\n", st.gpu_rounds ? st.gpu_lat_sum / st.gpu_rounds : 0, st.gpu_lat_max,
 		       o->delay_ns);
+		printf("doorbell->seen    min=%" PRIu64 " avg=%" PRIu64 " max=%" PRIu64
+		       " ns  (cache maint %s)\n", st.seen_min,
+		       st.gpu_rounds ? st.seen_sum / st.gpu_rounds : 0, st.seen_max,
+		       o->cmo ? "on" : "off");
+		printf("doorbell->seen    <1us %" PRIu64 " | <2us %" PRIu64 " | <5us %" PRIu64
+		       " | <20us %" PRIu64 " | <100us %" PRIu64 " | >=100us %" PRIu64 "\n",
+		       st.seen_bucket[0], st.seen_bucket[1], st.seen_bucket[2], st.seen_bucket[3],
+		       st.seen_bucket[4], st.seen_bucket[5]);
+		printf("                  这是盲区的上界：CQE 之后至少这么久 GPU 才开始读，\n"
+		       "                  比数据早到不超过这个量的 CQE 测不出来\n");
 		if (st.gpu_bad_rounds)
 			printf("bad words/round   %.1f / %u（每轮校验的字数）\n",
 			       (double)st.gpu_bad_words / st.gpu_bad_rounds, (unsigned)(o->win / 8));
@@ -1041,6 +1099,8 @@ static void usage(const char *p)
 	       "      校验第 i 轮时后面 Q-1 个 WR 还在写，验证满载下 CQE 也不早于数据\n"
 	       "  -p  HBM 缓冲区起始 PA，仅 cpu 模式用；默认从 dmesg GPU-TRACE 自动识别\n"
 	       "  -D  看到 CQE 后空转多少纳秒再检查\n"
+	       "  -C  门铃写完、读回执前对 ctrl 的 cache line 做 dc civac（gpu/neg）\n"
+	       "      GPU 读 host 内存若不 snoop CPU cache，不加它门铃要等 line 被换出才可见\n"
 	       "  -o  数据 WR 的 place_order：0 无序（默认，接近真实用法）1 松序 2 强序\n"
 	       "      强序会把每笔写串行化，带宽掉一个数量级，余量大到测不出任何窗口\n", p);
 }
@@ -1056,7 +1116,7 @@ static int parse(int argc, char **argv, struct opts *o)
 	o->win = 64UL << 10;
 	o->qdepth = 1;
 	o->mode = M_CPU;
-	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:q:p:D:o:m:h")) != -1) {
+	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:q:p:D:o:m:Ch")) != -1) {
 		switch (ch) {
 		case 'd': o->dev = optarg; break;
 		case 'e': o->eid = (uint32_t)strtoul(optarg, NULL, 0); break;
@@ -1069,6 +1129,13 @@ static int parse(int argc, char **argv, struct opts *o)
 		case 'p': o->base_pa = strtoull(optarg, NULL, 0); break;
 		case 'D': o->delay_ns = strtoull(optarg, NULL, 0); break;
 		case 'o': o->order = atoi(optarg); break;
+		case 'C':
+			if (!HAVE_CMO) {
+				fprintf(stderr, "-C 只在 aarch64 上有效\n");
+				return -1;
+			}
+			o->cmo = 1;
+			break;
 		case 'm':
 			for (o->mode = 0; o->mode <= M_NEG; o->mode++)
 				if (!strcmp(optarg, mode_name[o->mode]))
@@ -1108,6 +1175,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	g_hz = tick_hz();
+	c.cmo = o.cmo;
 	printf("=== udma_order_test mode=%s dev=%s eid=%u gpu=%d size=0x%" PRIx64 " K=%u win=0x%"
 	       PRIx64 " Q=%u iters=%" PRIu64 " order=%d ===\n", mode_name[o.mode], o.dev, o.eid,
 	       o.gpu, o.size, o.slots, o.win, o.qdepth, o.iters, o.order);

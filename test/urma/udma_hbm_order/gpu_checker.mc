@@ -45,6 +45,10 @@ __global__ void checker_kernel(volatile unsigned int *ctrl,
             s_cmd = cmd;
             s_slot = ctrl[CTRL_SLOT];
             s_region = ctrl[CTRL_REGION];
+            if (blockIdx.x == 0) {
+                ctrl[CTRL_SEEN] = cmd;
+                __threadfence_system();
+            }
             s_bad = 0;
             s_off = 0;
             s_lo = 0;
