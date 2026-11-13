@@ -82,6 +82,7 @@ struct opts {
 	uint64_t win;
 	uint64_t base_pa;
 	uint64_t delay_ns; /* 看到信号后、第一次读之前空转这么久 */
+	int order;         /* 数据 WR 的 place_order：0 无序 1 松序 2 强序 */
 	enum mode mode;
 };
 
@@ -643,7 +644,7 @@ static int post_iter(struct ctx *c, const struct opts *o, uint64_t i, uint32_t s
 	uint64_t src = (uint64_t)(uintptr_t)c->src + (uint64_t)slot * o->size;
 
 	make_wr(&data, &ds, &dd, c->tjetty, src, c->src_seg, tseg_base(c->hbm_tseg), c->hbm_tseg,
-		(uint32_t)o->size, URMA_STRONG_ORDER, 1, i);
+		(uint32_t)o->size, o->order, 1, i);
 	return urma_post_jetty_send_wr(c->jetty, &data, &bad);
 }
 
@@ -918,9 +919,9 @@ static int run(struct ctx *c, const struct opts *o)
 	printf("elapsed           %.3f s, avg signal wait %" PRIu64 " ns\n",
 	       t2ns(ticks() - t_start) / 1e9, avg_wait);
 	if (avg_wait)
-		printf("implied rate      %.1f GB/s  <- 对比 lspci LnkSta 的链路能力；\n"
-		       "                  超过链路能力说明 CQE 可见时数据还没传完\n",
-		       (double)o->size / avg_wait);
+		printf("implied rate      %.2f GB/s (order=%d)  <- 远低于 lspci LnkSta 说明\n"
+		       "                  这是个余量很大的慢工况，测不出窗口不代表保序\n",
+		       (double)o->size / avg_wait, o->order);
 
 	if (o->mode != M_CPU) {
 		printf("gpu rounds        %" PRIu64 "\n", st.gpu_rounds);
@@ -977,7 +978,9 @@ static void usage(const char *p)
 	       "  -s  每轮数据大小，4K 整数倍（默认 8M）\n"
 	       "  -w  检查窗口 = HBM 缓冲区最后 W 字节，4K 整数倍（默认 64K）\n"
 	       "  -p  HBM 缓冲区起始 PA，仅 cpu 模式用；默认从 dmesg GPU-TRACE 自动识别\n"
-	       "  -D  看到 CQE 后空转多少纳秒再检查\n", p);
+	       "  -D  看到 CQE 后空转多少纳秒再检查\n"
+	       "  -o  数据 WR 的 place_order：0 无序（默认，接近真实用法）1 松序 2 强序\n"
+	       "      强序会把每笔写串行化，带宽掉一个数量级，余量大到测不出任何窗口\n", p);
 }
 
 static int parse(int argc, char **argv, struct opts *o)
@@ -990,7 +993,7 @@ static int parse(int argc, char **argv, struct opts *o)
 	o->slots = 16;
 	o->win = 64UL << 10;
 	o->mode = M_CPU;
-	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:p:D:m:h")) != -1) {
+	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:p:D:o:m:h")) != -1) {
 		switch (ch) {
 		case 'd': o->dev = optarg; break;
 		case 'e': o->eid = (uint32_t)strtoul(optarg, NULL, 0); break;
@@ -1001,6 +1004,7 @@ static int parse(int argc, char **argv, struct opts *o)
 		case 'w': o->win = strtoull(optarg, NULL, 0); break;
 		case 'p': o->base_pa = strtoull(optarg, NULL, 0); break;
 		case 'D': o->delay_ns = strtoull(optarg, NULL, 0); break;
+		case 'o': o->order = atoi(optarg); break;
 		case 'm':
 			for (o->mode = 0; o->mode <= M_NEG; o->mode++)
 				if (!strcmp(optarg, mode_name[o->mode]))
@@ -1012,9 +1016,11 @@ static int parse(int argc, char **argv, struct opts *o)
 			return -1;
 		}
 	}
-	if (!o->size || o->size % PG || !o->win || o->win % PG || o->win > o->size ||
-	    o->slots < 2 || o->slots > 0xffff || o->size > 0xffffffffULL)
+	if (!o->size || o->size % PG || !o->win || o->win % PG || o->slots < 2 ||
+	    o->slots > 0xffff || o->size > 0xffffffffULL || o->order < 0 || o->order > 2)
 		return -1;
+	if (o->win > o->size)
+		o->win = o->size; /* 小包时窗口退化为整个缓冲区 */
 	return 0;
 }
 
@@ -1032,8 +1038,8 @@ int main(int argc, char **argv)
 	}
 	g_hz = tick_hz();
 	printf("=== udma_order_test mode=%s dev=%s eid=%u gpu=%d size=0x%" PRIx64 " K=%u win=0x%"
-	       PRIx64 " iters=%" PRIu64 " ===\n", mode_name[o.mode], o.dev, o.eid, o.gpu, o.size,
-	       o.slots, o.win, o.iters);
+	       PRIx64 " iters=%" PRIu64 " order=%d ===\n", mode_name[o.mode], o.dev, o.eid, o.gpu,
+	       o.size, o.slots, o.win, o.iters, o.order);
 
 	if (timer_selfcheck() != 0)
 		return 1;
