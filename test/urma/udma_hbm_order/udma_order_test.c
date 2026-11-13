@@ -852,6 +852,7 @@ static int run(struct ctx *c, const struct opts *o)
 	struct stats st;
 	uint64_t t_start = ticks();
 	uint64_t avg_wait;
+	uint64_t done = 0;
 
 	memset(&st, 0, sizeof(st));
 	if (o->mode == M_CPU && calibrate(c, o) != 0)
@@ -891,6 +892,13 @@ static int run(struct ctx *c, const struct opts *o)
 
 		if (o->mode == M_NEG && wait_cqe(c) != 0)
 			return -1;
+		done = i + 1;
+
+		/* 负对照只要证明检测器能抓到，攒够几条明细就收工。 */
+		if (o->mode == M_NEG && st.gpu_bad_rounds >= MAX_DETAIL) {
+			printf("\n[neg ] 已抓到 %" PRIu64 " 轮错误，提前结束\n", st.gpu_bad_rounds);
+			break;
+		}
 
 		if ((i + 1) % PROGRESS_EVERY == 0) {
 			if (o->mode == M_CPU)
@@ -904,9 +912,9 @@ static int run(struct ctx *c, const struct opts *o)
 		}
 	}
 
-	avg_wait = o->iters ? st.wait_ns_sum / o->iters : 0;
+	avg_wait = done ? st.wait_ns_sum / done : 0;
 	printf("\n\n========== result: mode=%s size=0x%" PRIx64 " win=0x%" PRIx64 " iters=%" PRIu64
-	       " ==========\n", mode_name[o->mode], o->size, o->win, o->iters);
+	       "/%" PRIu64 " ==========\n", mode_name[o->mode], o->size, o->win, done, o->iters);
 	printf("elapsed           %.3f s, avg signal wait %" PRIu64 " ns\n",
 	       t2ns(ticks() - t_start) / 1e9, avg_wait);
 	if (avg_wait)
