@@ -377,16 +377,68 @@ static void teardown(struct ctx *c, const struct opts *o)
 
 /* ---------------- hbm_peek 窗口 ---------------- */
 
+/*
+ * 从 dmesg 里认本次 mcMalloc 的 HBM 物理地址。
+ * udma 在 pin 成功时打印：
+ *   [GPU-TRACE] pin OK provider=metax gpu_va=0x.. mapped=0x.. ... nents=1 first_pa=0x..
+ * 取 gpu_va 命中、nents=1、mapped 够大的最后一条。
+ */
+static uint64_t pa_from_dmesg(const struct ctx *c, const struct opts *o)
+{
+	char line[1024];
+	uint64_t found = 0;
+	FILE *f = popen("dmesg 2>/dev/null", "r");
+
+	if (!f) {
+		fprintf(stderr, "[pa  ] 无法执行 dmesg\n");
+		return 0;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		uint64_t gpu_va = 0, mapped = 0, first_pa = 0;
+		unsigned nents = 0;
+		const char *p = strstr(line, "[GPU-TRACE] pin OK");
+		const char *q;
+
+		if (!p)
+			continue;
+		if (!(q = strstr(p, "gpu_va=")) || sscanf(q, "gpu_va=0x%" SCNx64, &gpu_va) != 1)
+			continue;
+		if (!(q = strstr(p, "mapped=")) || sscanf(q, "mapped=0x%" SCNx64, &mapped) != 1)
+			continue;
+		if (!(q = strstr(p, "nents=")) || sscanf(q, "nents=%u", &nents) != 1)
+			continue;
+		if (!(q = strstr(p, "first_pa=")) ||
+		    sscanf(q, "first_pa=0x%" SCNx64, &first_pa) != 1)
+			continue;
+		if (gpu_va != (uint64_t)(uintptr_t)c->hbm || mapped < o->size)
+			continue;
+		if (nents != 1) {
+			fprintf(stderr, "[pa  ] 匹配到 gpu_va=0x%" PRIx64 " 但 nents=%u，"
+				"HBM 物理不连续，无法用本测试\n", gpu_va, nents);
+			found = 0;
+			continue;
+		}
+		found = first_pa;
+	}
+	pclose(f);
+	if (found)
+		printf("[pa  ] 自动识别：gpu_va=%p -> PA 0x%" PRIx64 "（来自 dmesg GPU-TRACE）\n",
+		       c->hbm, found);
+	return found;
+}
+
 static int open_window(struct ctx *c, const struct opts *o)
 {
 	struct hbm_peek_win w;
 	uint64_t base = o->base_pa;
 
 	c->win_hbm_off = o->size - o->win;
+	if (!base)
+		base = pa_from_dmesg(c, o);
 	if (!base) {
-		printf("\n请在 dmesg 里找 HBM seg 的 PA：\n"
+		printf("\n自动识别失败。手工查：\n"
 		       "  dmesg | grep 'GPU-TRACE] pin OK' | tail -1\n"
-		       "  缓冲区起始 PA = first_pa + (%p - gpu_va)    （nents 必须为 1，否则 PA 不连续）\n"
+		       "  缓冲区起始 PA = first_pa + (%p - gpu_va)    （nents 必须为 1）\n"
 		       "输入缓冲区起始 PA（0x...）：",
 		       c->hbm);
 		fflush(stdout);
@@ -686,7 +738,7 @@ static void usage(const char *p)
 	       "          [-w win] [-p base_pa] [-m flag|cqe|neg-first|neg-order|blast]\n"
 	       "  -s  每轮数据大小，4K 整数倍（默认 1M）\n"
 	       "  -w  检查窗口 = HBM 缓冲区最后 W 字节，4K 整数倍（默认 4K）\n"
-	       "  -p  HBM 缓冲区起始 PA；不给则运行中提示输入\n", p);
+	       "  -p  HBM 缓冲区起始 PA；默认从 dmesg 的 GPU-TRACE 自动识别\n", p);
 }
 
 static int parse(int argc, char **argv, struct opts *o)
