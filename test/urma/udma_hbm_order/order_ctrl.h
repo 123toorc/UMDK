@@ -12,7 +12,7 @@
  *   [CTRL_CMD]       WAIT_HOST 下的门铃；任何模式下写 CTRL_STOP 让算子退出
  *   [CTRL_SEEN]      block 0 看到第 r 轮信号、开始读 HBM 之前回写 r+1
  *   [CTRL_SEEN_DW0]  WAIT_CQE 时 block 0 看到的 CQE 第 0 个字（含 status）
- *   [CTRL_SEEN_UDL]  WAIT_CQE 时 block 0 看到的 CQE user_data 低 32 位
+ *   [CTRL_SEEN_DW1]  WAIT_CQE 时 block 0 看到的 CQE 第 1 个字（低 16 位 = entry_idx）
  *   每个 block 一条回执，位于 CTRL_BLK_BASE + b * CTRL_BLK_STRIDE：
  *     [BLK_DONE] 处理完的 r+1，必须最后写
  *     [BLK_BAD]  本 block 不匹配的字数
@@ -32,7 +32,7 @@
 
 #define CTRL_SEEN 16
 #define CTRL_SEEN_DW0 17
-#define CTRL_SEEN_UDL 18
+#define CTRL_SEEN_DW1 18
 
 #define CTRL_BLK_BASE 32
 #define CTRL_BLK_STRIDE 8
@@ -49,10 +49,27 @@
 #define WAIT_HBM 1
 #define WAIT_CQE 2
 
-/* CQE 第 0 个字：bit2 = owner，bit24..31 = status；第 5 个字 = user_data 低 32 位 */
+/*
+ * CQE 第 0 个字：bit2 = owner，bit24..31 = status。
+ * 第 1 个字低 16 位 entry_idx = 完成的 WQE 在 SQ 里的位置，用来认 WR。
+ * 第 5/6 个字 user_data 是 provider 的 SQ 队列指针，不是 WR 的 user_ctx。
+ */
 #define CQE_OWNER_SHIFT 2
 #define CQE_STATUS_SHIFT 24
+#define CQE_IDX_DW 1
+#define CQE_IDX_MASK 0xFFFFu
 #define CQE_UDL_DW 5
+
+/*
+ * GPU 怎么读它轮询的那个字（HBM 门铃/flag、CQE）：
+ *   POLL_VOLATILE  普通 volatile 读
+ *   POLL_FENCE     每次读之前 __threadfence_system()
+ *   POLL_CAS       atomicCAS(p, 不可能的值, 同值)：在原子单元里读，不写
+ * host 内存（门铃、DRAM 里的 CQ）一律 volatile，不对 host 内存做原子操作。
+ */
+#define POLL_VOLATILE 0
+#define POLL_FENCE 1
+#define POLL_CAS 2
 
 /* 地址一律用 64 位整数传，gcc 与 mxcc 两边布局一致 */
 struct checker_args {
@@ -69,7 +86,7 @@ struct checker_args {
 	unsigned int cq_stride;    /* CQE 大小，字节 */
 	unsigned int cq_cnt;       /* CQ 项数，2 的幂 */
 	unsigned int cq_n0;        /* 第 0 轮对应的 CQ 序号 */
-	unsigned int pad;
+	unsigned int poll;         /* POLL_* */
 };
 
 #endif

@@ -85,6 +85,7 @@
 #define FLAG_SLOTS 512
 #define FLAG_BYTES (FLAG_SLOTS * 8UL)
 #define JFC_DEPTH 512
+#define SQ_DEPTH 128
 #define JFC_CI_MASK ((1U << 22) - 1)
 #define CAL_UCTX_A 0xCA11000000000001ULL
 #define CAL_UCTX_B 0xCA11000000000002ULL
@@ -155,6 +156,7 @@ struct opts {
 	int order;         /* 数据 WR 的 place_order：0 无序 1 松序 2 强序 */
 	int flag_order;    /* gpu-flag 里 flag WR 的 place_order */
 	int jfc_id;        /* gpu-cq-hbm 用的 JFC ID，-1 = 从 dmesg 找 UCP 号段 */
+	int poll;          /* GPU 轮询 HBM 里的字用的 POLL_*，-1 = 默认 */
 	int cmo;           /* 门铃/回执的 cache line 每次都做 clean+invalidate */
 	enum mode mode;
 };
@@ -191,6 +193,8 @@ struct ctx {
 	volatile uint8_t *cq_host;
 	uint64_t cq_gpu;
 	uint32_t cq_stride, cq_cnt, cq_n;
+	/* 第 n 项 CQE 的 entry_idx 应为 (e0 + n*d) & emask；emask=0 表示不核对 */
+	uint32_t cq_e0, cq_d, cq_emask, cq_udl;
 	volatile uint32_t *cq_db;
 	void *cq_reg;
 	int jfc_ucp;
@@ -713,7 +717,7 @@ static int setup_jetty(struct ctx *c, const struct opts *o)
 
 	memset(&jcfg, 0, sizeof(jcfg));
 	jcfg.flag.bs.share_jfr = 1;
-	jcfg.jfs_cfg.depth = 128;
+	jcfg.jfs_cfg.depth = SQ_DEPTH;
 	jcfg.jfs_cfg.trans_mode = URMA_TM_RC;
 	jcfg.jfs_cfg.max_sge = 1;
 	jcfg.jfs_cfg.max_rsge = 1;
@@ -952,43 +956,70 @@ static void cq_advance(struct ctx *c)
 }
 
 /*
- * CQE 大小：发两个 WR，第 0 项必在偏移 0，在候选偏移里找 user_data 等于
- * 第二个 WR 的那一项。两项都由 host 消费掉，GPU 从第 2 项开始。
+ * CQE 大小与 WR 的认法：发两个 WR，第 0 项必在偏移 0。send CQE 的 user_data
+ * 是 provider 的 SQ 队列指针（两项相同），entry_idx 是 WQE 在 SQ 里的位置。
+ * 在候选偏移里找 user_data 相同、entry_idx 不同的那一项，两者之差就是每个
+ * WR 占的 SQ 位置数。两项都由 host 消费掉，GPU 从第 2 项开始。
  */
 static int cq_calibrate(struct ctx *c, const struct opts *o)
 {
 	static const uint32_t cand[] = { 32, 64, 128, 256 };
+	uint32_t dw0, e1 = 0;
 	uint64_t t0;
 
 	if (post_iter(c, o, CAL_UCTX_A, o->slots - 1, 0) != 0 || cq_wait_entry(c, 0, 64) != 0)
 		return -1;
-	if (cqe_dw(c, 0, 64, CQE_UDL_DW) != (uint32_t)CAL_UCTX_A) {
-		fprintf(stderr, "[cq  ] CQ[0] user_data=0x%08x，不是校准 WR —— CQE 格式不符\n",
-			cqe_dw(c, 0, 64, CQE_UDL_DW));
+	dw0 = cqe_dw(c, 0, 64, 0);
+	if (dw0 >> CQE_STATUS_SHIFT) {
+		fprintf(stderr, "[cq  ] CQ[0] status=%u，校准 WR 失败\n", dw0 >> CQE_STATUS_SHIFT);
 		return -1;
 	}
+	c->cq_e0 = cqe_dw(c, 0, 64, CQE_IDX_DW) & CQE_IDX_MASK;
+	c->cq_udl = cqe_dw(c, 0, 64, CQE_UDL_DW);
 	if (post_iter(c, o, CAL_UCTX_B, o->slots - 1, 0) != 0)
 		return -1;
 	t0 = ticks();
 	while (!c->cq_stride) {
 		for (unsigned k = 0; k < sizeof(cand) / sizeof(cand[0]); k++) {
 			if (cqe_valid(cqe_dw(c, 1, cand[k], 0), 1, c->cq_cnt) &&
-			    cqe_dw(c, 1, cand[k], CQE_UDL_DW) == (uint32_t)CAL_UCTX_B) {
+			    cqe_dw(c, 1, cand[k], CQE_UDL_DW) == c->cq_udl &&
+			    (cqe_dw(c, 1, cand[k], CQE_IDX_DW) & CQE_IDX_MASK) != c->cq_e0) {
 				c->cq_stride = cand[k];
+				e1 = cqe_dw(c, 1, cand[k], CQE_IDX_DW) & CQE_IDX_MASK;
 				break;
 			}
 		}
 		if (t2ns(ticks() - t0) > WAIT_TIMEOUT_NS) {
-			fprintf(stderr, "[cq  ] 第二个校准 CQE 在任何候选偏移都找不到\n");
+			fprintf(stderr, "[cq  ] 第二个校准 CQE 在任何候选偏移都找不到"
+				"（CQ[0] dw0=0x%08x dw1=0x%08x dw5=0x%08x）\n", dw0,
+				cqe_dw(c, 0, 64, CQE_IDX_DW), c->cq_udl);
 			return -1;
 		}
 	}
+	c->cq_d = (e1 - c->cq_e0) & CQE_IDX_MASK;
+	/* SQ 至少有 SQ_DEPTH*d 个位置且是 2 的幂，entry_idx 按它或 16 位回绕 */
+	if (c->cq_d && !(c->cq_d & (c->cq_d - 1)))
+		c->cq_emask = ((uint64_t)SQ_DEPTH * c->cq_d >= 0x10000) ? CQE_IDX_MASK
+								    : SQ_DEPTH * c->cq_d - 1;
+	else
+		fprintf(stderr, "[cq  ] 每个 WR 占 %u 个 SQ 位置，不是 2 的幂，不核对 entry_idx\n",
+			c->cq_d);
 	c->cq_n = 0;
 	cq_advance(c);
 	cq_advance(c);
-	DBG("[cq  ] CQE 大小 %u 字节，%u 项，GPU 从第 %u 项开始看\n", c->cq_stride, c->cq_cnt,
-	       c->cq_n);
+	DBG("[cq  ] CQE 大小 %u 字节，%u 项；entry_idx 起点 %u 步长 %u 掩码 0x%x；GPU 从第 %u 项开始看\n",
+	    c->cq_stride, c->cq_cnt, c->cq_e0, c->cq_d, c->cq_emask, c->cq_n);
 	return 0;
+}
+
+/* 第 n 项 CQE 是不是第 n-2 个测试 WR、且成功 */
+static int cqe_ok(const struct ctx *c, uint32_t n, uint32_t dw0, uint32_t dw1)
+{
+	if (dw0 >> CQE_STATUS_SHIFT)
+		return 0;
+	if (!c->cq_emask)
+		return 1;
+	return ((dw1 - c->cq_e0 - n * c->cq_d) & c->cq_emask) == 0;
 }
 
 static int setup_cq(struct ctx *c, const struct opts *o)
@@ -1060,23 +1091,37 @@ static int setup_cq(struct ctx *c, const struct opts *o)
 /* GPU 已经判过第 i 轮；host 再核对一遍这项 CQE 并推进 CI。 */
 static int cq_consume(struct ctx *c, struct stats *st, uint64_t i)
 {
-	uint32_t n = c->cq_n, dw0, udl;
+	uint32_t n = c->cq_n, dw0, dw1;
 
 	if (cq_wait_entry(c, n, c->cq_stride) != 0)
 		return -1;
 	dw0 = cqe_dw(c, n, c->cq_stride, 0);
-	udl = cqe_dw(c, n, c->cq_stride, CQE_UDL_DW);
-	if ((dw0 >> CQE_STATUS_SHIFT) || udl != (uint32_t)i) {
+	dw1 = cqe_dw(c, n, c->cq_stride, CQE_IDX_DW);
+	if (!cqe_ok(c, n, dw0, dw1) || cqe_dw(c, n, c->cq_stride, CQE_UDL_DW) != c->cq_udl) {
 		st->cqe_ooo++;
 		if (st->detail++ < detail_cap())
-			printf("  [cqe-bad] host: CQ[%u] status=%u user_data=0x%08x want WR %" PRIu64
-			       "\n", n, dw0 >> CQE_STATUS_SHIFT, udl, i);
+			printf("  [cqe-bad] host: CQ[%u] status=%u entry_idx=%u want %u (WR %" PRIu64
+			       ")\n", n, dw0 >> CQE_STATUS_SHIFT, dw1 & CQE_IDX_MASK,
+			       (c->cq_e0 + n * c->cq_d) & CQE_IDX_MASK, i);
 	}
 	cq_advance(c);
 	return 0;
 }
 
 /* ---------------- GPU 校验算子 ---------------- */
+
+/* 轮询的字在 HBM 里才用 -P；host 内存（DRAM 门铃、DRAM CQ）只能 volatile 读 */
+static int polls_hbm(enum mode m)
+{
+	return modes[m].wait == WAIT_HBM || m == M_GPU_CQ_HBM;
+}
+
+static int gpu_poll_kind(const struct opts *o)
+{
+	if (!polls_hbm(o->mode))
+		return POLL_VOLATILE;
+	return o->poll < 0 ? POLL_CAS : o->poll;
+}
 
 /* GPU 算子的控制块：pinned host 内存，host 写门铃/STOP、算子回执。 */
 static int setup_gpu_checker(struct ctx *c, const struct opts *o)
@@ -1112,6 +1157,7 @@ static int setup_gpu_checker(struct ctx *c, const struct opts *o)
 	a.cq_stride = c->cq_stride;
 	a.cq_cnt = c->cq_cnt;
 	a.cq_n0 = c->cq_n;
+	a.poll = (unsigned int)gpu_poll_kind(o);
 	if (gpu_checker_start(&a) != 0)
 		return -1;
 
@@ -1183,21 +1229,24 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 		if (__atomic_load_n(&c->ctrl[CTRL_SEEN], __ATOMIC_ACQUIRE) == cmd)
 			break;
 		if (t2ns(ticks() - t0) > WAIT_TIMEOUT_NS) {
-			fprintf(stderr, "GPU checker never saw round %" PRIu64 " seen=%u\n", i,
-				c->ctrl[CTRL_SEEN]);
+			fprintf(stderr, "GPU checker never saw round %" PRIu64 " seen=%u%s\n", i,
+				c->ctrl[CTRL_SEEN],
+				polls_hbm(o->mode) ? "（GPU 看不到 HBM 里的新值，换 -P 试）" : "");
 			return -1;
 		}
 	}
 	record_seen(st, t2ns(ticks() - t0));
 
 	if (mi->wait == WAIT_CQE) {
-		uint32_t dw0 = c->ctrl[CTRL_SEEN_DW0], udl = c->ctrl[CTRL_SEEN_UDL];
+		uint32_t dw0 = c->ctrl[CTRL_SEEN_DW0], dw1 = c->ctrl[CTRL_SEEN_DW1];
+		uint32_t n = c->cq_n;
 
-		if ((dw0 >> CQE_STATUS_SHIFT) || udl != (uint32_t)i) {
+		if (!cqe_ok(c, n, dw0, dw1)) {
 			st->cqe_ooo++;
 			if (st->detail++ < detail_cap())
-				printf("  [cqe-bad] gpu: status=%u user_data=0x%08x want WR %" PRIu64
-				       "\n", dw0 >> CQE_STATUS_SHIFT, udl, i);
+				printf("  [cqe-bad] gpu: CQ[%u] status=%u entry_idx=%u want %u (WR %"
+				       PRIu64 ")\n", n, dw0 >> CQE_STATUS_SHIFT, dw1 & CQE_IDX_MASK,
+				       (c->cq_e0 + n * c->cq_d) & CQE_IDX_MASK, i);
 		}
 	}
 
@@ -1460,10 +1509,11 @@ static void print_result_line(const struct ctx *c, const struct opts *o, const s
 	uint64_t n = cpu ? st->rd_n : st->gpu_rounds;
 	uint64_t sum = cpu ? st->rd_sum : st->seen_sum;
 
-	printf("RESULT mode=%s q=%u O=%d rounds=%" PRIu64 " secs=%.0f gbps=%.2f bad=%" PRIu64
+	printf("RESULT mode=%s q=%u O=%d P=%d rounds=%" PRIu64 " secs=%.0f gbps=%.2f bad=%" PRIu64
 	       " cqe_bad=%" PRIu64 " %s_avg_ns=%" PRIu64 " %s_max_ns=%" PRIu64 " base_ns=%" PRIu64
 	       " verdict=%s\n",
-	       mi->name, o->qdepth, o->mode == M_GPU_FLAG ? o->flag_order : -1, done,
+	       mi->name, o->qdepth, o->mode == M_GPU_FLAG ? o->flag_order : -1,
+	       polls_hbm(o->mode) ? gpu_poll_kind(o) : -1, done,
 	       elapsed_ns / 1e9, elapsed_ns ? (double)done * o->size / elapsed_ns : 0.0,
 	       cpu ? st->stale : st->gpu_bad_rounds, st->cqe_ooo,
 	       cpu ? "rd" : "seen", n ? sum / n : 0, cpu ? "rd" : "seen",
@@ -1546,7 +1596,7 @@ static int run(struct ctx *c, const struct opts *o)
 			break;
 		}
 
-		if (g_dbg && (i + 1) % PROGRESS_EVERY == 0) {
+		if (g_dbg && (i + 1) % PROGRESS_EVERY == 0 && isatty(STDOUT_FILENO)) {
 			if (o->mode == M_CPU_READ)
 				printf("\r[prog] %" PRIu64 "  stale=%" PRIu64 "  first-read avg=%"
 				       PRIu64 "ns   ", i + 1, st.stale,
@@ -1566,6 +1616,8 @@ static int run(struct ctx *c, const struct opts *o)
 	       elapsed_ns ? (double)done * o->size / elapsed_ns : 0.0);
 	if (o->mode == M_GPU_FLAG)
 		printf("  flag order=%d", o->flag_order);
+	if (polls_hbm(o->mode))
+		printf("  poll=%d", gpu_poll_kind(o));
 	printf("\n");
 	DBG("mode              %s\n", mi->desc);
 	if (mi->cqe_first)
@@ -1624,7 +1676,7 @@ static void usage(const char *p)
 {
 	printf("usage: %s [-m mode] [-d dev] [-e eid] [-g gpu] [-s size] [-n iters] [-k slots]\n"
 	       "          [-w win] [-q depth] [-p base_pa] [-D delay_ns] [-o order] [-O order]\n"
-	       "          [-J jfc_id] [-t secs] [-C] [-v]\n\n", p);
+	       "          [-J jfc_id] [-P poll] [-t secs] [-C] [-v]\n\n", p);
 	printf("  -m 模式（默认 cpu-read）：\n");
 	for (int m = 0; m < M_NR; m++)
 		printf("     %-12s %s%s%s%s\n", modes[m].name, modes[m].desc,
@@ -1644,6 +1696,8 @@ static void usage(const char *p)
 	       "  -o  数据 WR 的 place_order：0 无序（默认）1 松序 2 强序\n"
 	       "  -O  gpu-flag 里 flag WR 的 place_order（默认 0）\n"
 	       "  -J  gpu-cq-hbm 用的 JFC ID；默认取 dmesg 里 UCP JFC 号段的第一个\n"
+	       "  -P  GPU 怎么轮询 HBM 里的字（cpu-db-hbm、gpu-flag、gpu-cq-hbm、neg-hbm）：\n"
+	       "      0 volatile  1 每次先 __threadfence_system  2 atomicCAS（默认）\n"
 	       "  -C  门铃写完、读回执前对 ctrl 的 cache line 做 dc civac\n");
 }
 
@@ -1669,8 +1723,9 @@ static int parse(int argc, char **argv, struct opts *o)
 	o->win = 64UL << 10;
 	o->qdepth = 1;
 	o->jfc_id = -1;
+	o->poll = -1;
 	o->mode = M_CPU_READ;
-	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:q:p:D:o:O:J:m:t:Cvh")) != -1) {
+	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:q:p:D:o:O:J:P:m:t:Cvh")) != -1) {
 		switch (ch) {
 		case 'd': o->dev = optarg; break;
 		case 'e': o->eid = (uint32_t)strtoul(optarg, NULL, 0); break;
@@ -1687,6 +1742,7 @@ static int parse(int argc, char **argv, struct opts *o)
 		case 'o': o->order = atoi(optarg); break;
 		case 'O': o->flag_order = atoi(optarg); break;
 		case 'J': o->jfc_id = (int)strtol(optarg, NULL, 0); break;
+		case 'P': o->poll = atoi(optarg); break;
 		case 'C':
 			if (!HAVE_CMO) {
 				fprintf(stderr, "-C 只在 aarch64 上有效\n");
@@ -1706,7 +1762,7 @@ static int parse(int argc, char **argv, struct opts *o)
 	}
 	if (!o->size || o->size % PG || !o->win || o->win % PG || o->slots < 2 ||
 	    o->slots > 0xffff || o->size > 0xffffffffULL || o->order < 0 || o->order > 2 ||
-	    o->flag_order < 0 || o->flag_order > 2)
+	    o->flag_order < 0 || o->flag_order > 2 || o->poll < -1 || o->poll > POLL_CAS)
 		return -1;
 	if (o->secs && !o->iters_set)
 		o->iters = UINT64_MAX;
@@ -1728,6 +1784,7 @@ int main(int argc, char **argv)
 	struct ctx c;
 	int ret = 1;
 
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	memset(&o, 0, sizeof(o));
 	memset(&c, 0, sizeof(c));
 	if (parse(argc, argv, &o) != 0) {

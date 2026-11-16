@@ -11,7 +11,10 @@
 #   DEV EID GPU SIZE    透传给 -d -e -g -s
 #   PA        HBM 起始 PA（-p），dmesg 自动识别失败时用
 #   JFC_ID    gpu-cq-hbm 用的 JFC ID（-J）
-#   EXTRA     追加给每个用例的参数，比如 "-v"
+#   POLL      GPU 轮询 HBM 里的字的方式（-P 0/1/2，默认 2 = atomicCAS）
+#   EXTRA     追加给每个用例的参数
+#
+# 日志总是带 -v（初始化细节、逐条明细），屏幕上只打结论。
 #   OUT       结果目录（默认 ./results/<时间>）
 set -u
 
@@ -55,6 +58,8 @@ COMMON=()
 [ -n "${SIZE:-}" ] && COMMON+=(-s "$SIZE")
 [ -n "${PA:-}" ] && COMMON+=(-p "$PA")
 [ -n "${JFC_ID:-}" ] && COMMON+=(-J "$JFC_ID")
+[ -n "${POLL:-}" ] && COMMON+=(-P "$POLL")
+COMMON+=(-v)
 # shellcheck disable=SC2206
 [ -n "${EXTRA:-}" ] && COMMON+=($EXTRA)
 
@@ -89,8 +94,16 @@ for c in "${SEL[@]}"; do
 	cmd=("$BIN" $args -t "$secs" ${COMMON[@]+"${COMMON[@]}"})
 	printf '[%s] %-16s %-40s ' "$(date +%H:%M:%S)" "$name" "${cmd[*]:1}"
 	echo "# ${cmd[*]}" >"$log"
-	timeout --signal=INT --kill-after=30 $((secs + 180)) "${cmd[@]}" </dev/null >>"$log" 2>&1
+	err="$OUT/.$name.err"
+	timeout --signal=INT --kill-after=30 $((secs + 180)) "${cmd[@]}" </dev/null >>"$log" 2>"$err"
 	rc=$?
+	cat "$err" >>"$log"
+	first_err="$(head -1 "$err")"
+	rm -f "$err"
+	if [ $rc -ge 128 ] && [ $rc -ne 130 ]; then
+		first_err="被信号 $((rc - 128)) 杀掉，dmesg 附在日志末尾"
+		{ echo "==== dmesg | tail -60 ===="; dmesg | tail -60; } >>"$log" 2>&1
+	fi
 	line="$(grep '^RESULT ' "$log" | tail -1)"
 	if [ -n "$line" ]; then
 		RES[$name]="$line"
@@ -102,7 +115,7 @@ for c in "${SEL[@]}"; do
 		else
 			RES[$name]="ERROR rc=$rc"
 		fi
-		echo "${RES[$name]}  ($(grep -v '^#' "$log" | tail -1))"
+		echo "${RES[$name]}  ($first_err)"
 	fi
 	sleep 2
 done

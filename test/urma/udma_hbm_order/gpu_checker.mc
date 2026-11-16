@@ -14,11 +14,34 @@
 #include "order_ctrl.h"
 
 /*
- * 全部用 volatile 读：防止编译器把 HBM 的值在寄存器里留到下一轮，
- * 也防止把自旋读优化掉。注意这只绕开编译器和 L1，绕不开 L2 —— 若
- * MetaX 的 L2 会缓存 HBM 且 inbound PCIe 写不作废它，算子会读到自己
- * 缓存里的旧值。用 -D 加大延迟后仍然报错，就说明是缓存而不是乱序。
+ * 数据一律 volatile 读，防止编译器把值留在寄存器里或把自旋读优化掉。
+ * 轮询的那个字按 a.poll 读：实测普通 volatile 轮询 HBM 里的字时，GPU 只看到
+ * 第一次读到的值，之后外部（BAR / UDMA）写进来的新值一直看不到 —— 说明
+ * 这一路 volatile 读会命中 GPU 自己的缓存。
  */
+#define CAS_NEVER64 0xC0FFEE00DEADBEEFull
+#define CAS_NEVER32 0xDEADBEEFu
+
+static __device__ __forceinline__ unsigned long long poll64(const volatile unsigned long long *p,
+                                                            unsigned int how)
+{
+    if (how == POLL_CAS)
+        return atomicCAS((unsigned long long *)p, CAS_NEVER64, CAS_NEVER64);
+    if (how == POLL_FENCE)
+        __threadfence_system();
+    return *p;
+}
+
+static __device__ __forceinline__ unsigned int poll32(const volatile unsigned int *p,
+                                                      unsigned int how)
+{
+    if (how == POLL_CAS)
+        return atomicCAS((unsigned int *)p, CAS_NEVER32, CAS_NEVER32);
+    if (how == POLL_FENCE)
+        __threadfence_system();
+    return *p;
+}
+
 __global__ void checker_kernel(struct checker_args a)
 {
     __shared__ unsigned int s_stop;
@@ -34,7 +57,7 @@ __global__ void checker_kernel(struct checker_args a)
 
     for (unsigned int r = 0;; r++) {
         if (tid == 0) {
-            unsigned int dw0 = 0, udl = 0;
+            unsigned int dw0 = 0, dw1 = 0;
 
             s_stop = 0;
             for (unsigned int spin = 0;; spin++) {
@@ -50,7 +73,7 @@ __global__ void checker_kernel(struct checker_args a)
                     continue;
                 }
                 if (a.wait == WAIT_HBM) {
-                    if (words[r % a.qdepth] == (unsigned long long)r + 1) {
+                    if (poll64(&words[r % a.qdepth], a.poll) == (unsigned long long)r + 1) {
                         __threadfence();
                         break;
                     }
@@ -59,10 +82,10 @@ __global__ void checker_kernel(struct checker_args a)
                     const volatile unsigned int *e = (const volatile unsigned int *)
                         (cq + (unsigned long long)(n & (a.cq_cnt - 1)) * a.cq_stride);
 
-                    dw0 = e[0];
+                    dw0 = poll32(&e[0], a.poll);
                     if (((dw0 >> CQE_OWNER_SHIFT) & 1u) != ((n / a.cq_cnt) & 1u)) {
                         __threadfence();
-                        udl = e[CQE_UDL_DW];
+                        dw1 = poll32(&e[CQE_IDX_DW], a.poll);
                         break;
                     }
                 }
@@ -73,7 +96,7 @@ __global__ void checker_kernel(struct checker_args a)
             }
             if (!s_stop && blockIdx.x == 0) {
                 ctrl[CTRL_SEEN_DW0] = dw0;
-                ctrl[CTRL_SEEN_UDL] = udl;
+                ctrl[CTRL_SEEN_DW1] = dw1;
                 __threadfence_system();
                 ctrl[CTRL_SEEN] = r + 1;
                 __threadfence_system();
@@ -86,6 +109,7 @@ __global__ void checker_kernel(struct checker_args a)
         __syncthreads();
         if (s_stop)
             return;
+        __threadfence();
 
         {
             const volatile unsigned long long *p = hbm + (r % a.qdepth) * a.region_words;
