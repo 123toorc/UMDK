@@ -16,7 +16,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-U=${U:-$(cd "$SCRIPT_DIR/../../../src/urma" && pwd)}
+U=${U:-/home/g00953922/perftest/urma_dma_buf/umdk/src/urma}
 I=${I:-/home/g00953922/umdk_metax_isolated}
 MACA=${MACA:-/opt/maca-3.9.0}
 MXCC="$MACA/mxgpu_llvm/bin/mxcc"
