@@ -1160,6 +1160,19 @@ static int setup_gpu_checker(struct ctx *c, const struct opts *o)
 	a.poll = (unsigned int)gpu_poll_kind(o);
 	if (gpu_checker_start(&a) != 0)
 		return -1;
+	{
+		uint64_t t0 = ticks();
+		uint32_t echo;
+
+		while ((echo = __atomic_load_n(&c->ctrl[CTRL_ECHO], __ATOMIC_ACQUIRE)) == 0 &&
+		       t2ns(ticks() - t0) < WAIT_TIMEOUT_NS)
+			;
+		if (echo != (CHECKER_ABI | a.poll)) {
+			fprintf(stderr, "[gpu ] 算子回报 0x%08x，期望 0x%08x：链接的 gpu_checker.o 不是"
+				"这版源码编出来的，./build.sh -c 后重编\n", echo, CHECKER_ABI | a.poll);
+			return -1;
+		}
+	}
 
 	DBG("[gpu ] 常驻校验算子已启动：%u blocks x %u threads，ctrl=%p dctrl=%p\n"
 	       "[gpu ] 每轮校验 %u 个 8B 字（区域内偏移 0x%" PRIx64 " 起%s），Q=%u 个区域\n",

@@ -12,6 +12,7 @@
  *   [CTRL_CMD]       WAIT_HOST 下的门铃；任何模式下写 CTRL_STOP 让算子退出
  *   [CTRL_SEEN]      block 0 看到第 r 轮信号、开始读 HBM 之前回写 r+1
  *   [CTRL_SEEN_DW0]  WAIT_CQE 时 block 0 看到的 CQE 第 0 个字（含 status）
+ *   [CTRL_ECHO]      算子启动时回写 CHECKER_ABI | poll，host 据此确认链接的算子是新编的
  *   [CTRL_SEEN_DW1]  WAIT_CQE 时 block 0 看到的 CQE 第 1 个字（低 16 位 = entry_idx）
  *   每个 block 一条回执，位于 CTRL_BLK_BASE + b * CTRL_BLK_STRIDE：
  *     [BLK_DONE] 处理完的 r+1，必须最后写
@@ -33,6 +34,8 @@
 #define CTRL_SEEN 16
 #define CTRL_SEEN_DW0 17
 #define CTRL_SEEN_DW1 18
+#define CTRL_ECHO 19
+#define CHECKER_ABI 0xC4EC0200u
 
 #define CTRL_BLK_BASE 32
 #define CTRL_BLK_STRIDE 8

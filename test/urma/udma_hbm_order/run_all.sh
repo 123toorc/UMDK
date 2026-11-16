@@ -11,7 +11,7 @@
 #   DEV EID GPU SIZE    透传给 -d -e -g -s
 #   PA        HBM 起始 PA（-p），dmesg 自动识别失败时用
 #   JFC_ID    gpu-cq-hbm 用的 JFC ID（-J）
-#   POLL      GPU 轮询 HBM 里的字的方式（-P 0/1/2，默认 2 = atomicCAS）
+#   POLL      GPU 轮询 HBM 里的字的方式（-P 0/1/2）；不给就先用 neg-hbm 自动探测
 #   EXTRA     追加给每个用例的参数
 #
 # 日志总是带 -v（初始化细节、逐条明细），屏幕上只打结论。
@@ -24,19 +24,19 @@ DUR="${DUR:-600}"
 NEG_DUR="${NEG_DUR:-60}"
 OUT="${OUT:-$SCRIPT_DIR/results/$(date +%Y%m%d-%H%M%S)}"
 
-# 名字 | 参数（不含时间）| 是否负对照
+# 名字 | 参数（不含时间）| 标记：neg = 负对照，hbm = GPU 轮询 HBM 里的字（用 -P）
 ALL_CASES=(
 	"neg-dram|-m neg-dram|neg"
-	"neg-hbm|-m neg-hbm|neg"
+	"neg-hbm|-m neg-hbm|neg,hbm"
 	"cpu-read|-m cpu-read|"
 	"cpu-db-dram-q8|-m cpu-db-dram -q 8|"
-	"cpu-db-hbm-q1|-m cpu-db-hbm|"
-	"cpu-db-hbm-q8|-m cpu-db-hbm -q 8|"
+	"cpu-db-hbm-q1|-m cpu-db-hbm|hbm"
+	"cpu-db-hbm-q8|-m cpu-db-hbm -q 8|hbm"
 	"gpu-cq-dram-q8|-m gpu-cq-dram -q 8|"
-	"gpu-cq-hbm-q1|-m gpu-cq-hbm|"
-	"gpu-cq-hbm-q8|-m gpu-cq-hbm -q 8|"
-	"gpu-flag-q1|-m gpu-flag -O 0|"
-	"gpu-flag-q8|-m gpu-flag -q 8 -O 0|"
+	"gpu-cq-hbm-q1|-m gpu-cq-hbm|hbm"
+	"gpu-cq-hbm-q8|-m gpu-cq-hbm -q 8|hbm"
+	"gpu-flag-q1|-m gpu-flag -O 0|hbm"
+	"gpu-flag-q8|-m gpu-flag -q 8 -O 0|hbm"
 )
 
 if [ ! -x "$BIN" ]; then
@@ -58,7 +58,6 @@ COMMON=()
 [ -n "${SIZE:-}" ] && COMMON+=(-s "$SIZE")
 [ -n "${PA:-}" ] && COMMON+=(-p "$PA")
 [ -n "${JFC_ID:-}" ] && COMMON+=(-J "$JFC_ID")
-[ -n "${POLL:-}" ] && COMMON+=(-P "$POLL")
 COMMON+=(-v)
 # shellcheck disable=SC2206
 [ -n "${EXTRA:-}" ] && COMMON+=($EXTRA)
@@ -78,18 +77,56 @@ fi
 
 mkdir -p "$OUT"
 total=0
+need_poll=0
 for c in "${SEL[@]}"; do
-	[ "${c##*|}" = neg ] && total=$((total + NEG_DUR)) || total=$((total + DUR))
+	[[ "${c##*|}" == *neg* ]] && total=$((total + NEG_DUR)) || total=$((total + DUR))
+	[[ "${c##*|}" == *hbm* ]] && need_poll=1
 done
 echo "共 ${#SEL[@]} 个用例，最长约 $((total / 60)) 分钟；日志在 $OUT"
 echo
+
+# GPU 轮询自己 HBM 里的字时，普通 volatile 读可能一直看不到外部写进来的新值。
+# 用 neg-hbm 短跑依次试 -P 2/1/0，第一个能看到新值的用于所有 hbm 用例。
+POLL_OK=1
+if [ $need_poll = 1 ] && [ -z "${POLL:-}" ]; then
+	for p in 2 1 0; do
+		plog="$OUT/probe-poll-$p.log"
+		printf '[%s] %-16s %-40s ' "$(date +%H:%M:%S)" "probe -P $p" "-m neg-hbm -t 5 -P $p"
+		timeout --kill-after=10 60 "$BIN" -m neg-hbm -t 5 -P "$p" ${COMMON[@]+"${COMMON[@]}"} \
+			</dev/null >"$plog" 2>&1
+		if grep -q '^RESULT ' "$plog"; then
+			POLL=$p
+			echo "GPU 能看到 HBM 新值，hbm 用例用 -P $p"
+			break
+		fi
+		if grep -q '算子回报' "$plog"; then
+			echo
+			grep -m1 '算子回报' "$plog"
+			exit 1
+		fi
+		echo "看不到（$(grep -m1 -E 'never saw|算子回报|failed|失败' "$plog" || tail -1 "$plog")）"
+	done
+	if [ -z "${POLL:-}" ]; then
+		POLL_OK=0
+		echo "三种轮询方式 GPU 都看不到 HBM 里的新值，hbm 用例跳过（见 $OUT/probe-poll-*.log）"
+	fi
+	echo
+fi
 
 declare -A RES
 for c in "${SEL[@]}"; do
 	IFS='|' read -r name args kind <<<"$c"
 	secs=$DUR
-	[ "$kind" = neg ] && secs=$NEG_DUR
+	[[ "$kind" == *neg* ]] && secs=$NEG_DUR
 	log="$OUT/$name.log"
+	if [[ "$kind" == *hbm* ]]; then
+		if [ $POLL_OK = 0 ]; then
+			RES[$name]="SKIP 看不到HBM新值"
+			printf '[%s] %-16s %-40s SKIP\n' "$(date +%H:%M:%S)" "$name" "$args"
+			continue
+		fi
+		args="$args${POLL:+ -P $POLL}"
+	fi
 	# shellcheck disable=SC2086
 	cmd=("$BIN" $args -t "$secs" ${COMMON[@]+"${COMMON[@]}"})
 	printf '[%s] %-16s %-40s ' "$(date +%H:%M:%S)" "$name" "${cmd[*]:1}"
@@ -130,7 +167,7 @@ field() { sed -n "s/.* $2=\([^ ]*\).*/\1/p" <<<"$1"; }
 	for c in "${SEL[@]}"; do
 		name="${c%%|*}"
 		r="${RES[$name]}"
-		if [[ "$r" == ERROR* ]]; then
+		if [[ "$r" == ERROR* ]] || [[ "$r" == SKIP* ]]; then
 			printf '%-16s %-15s   见 %s\n' "$name" "$r" "$OUT/$name.log"
 			continue
 		fi

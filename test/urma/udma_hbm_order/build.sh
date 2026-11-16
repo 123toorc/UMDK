@@ -39,6 +39,7 @@ make ${KDIR:+KDIR=$KDIR}
 # mxcc 不继承 gcc 的 C++ include 路径，必须显式给 GCC 12 的头文件；
 # GCC 14 的 basic_string.h 与 MACA 的 __noinline__ 宏冲突，不能用。
 echo "[2/3] gpu_checker.o"
+rm -f gpu_checker.o udma_order_test
 "$MXCC" -x maca -c gpu_checker.mc -o gpu_checker.o \
 	-I/usr/include/c++/12 \
 	-I/usr/include/c++/12/aarch64-openEuler-linux

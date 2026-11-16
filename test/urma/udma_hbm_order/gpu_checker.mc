@@ -55,6 +55,11 @@ __global__ void checker_kernel(struct checker_args a)
     unsigned int gtid = blockIdx.x * blockDim.x + tid;
     unsigned int nthr = gridDim.x * blockDim.x;
 
+    if (blockIdx.x == 0 && tid == 0) {
+        ctrl[CTRL_ECHO] = CHECKER_ABI | a.poll;
+        __threadfence_system();
+    }
+
     for (unsigned int r = 0;; r++) {
         if (tid == 0) {
             unsigned int dw0 = 0, dw1 = 0;
