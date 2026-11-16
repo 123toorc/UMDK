@@ -1068,14 +1068,27 @@ static int setup_cq(struct ctx *c, const struct opts *o)
 		void *d = NULL;
 		void *h = (void *)(uintptr_t)va;
 
-		/* 这块是驱动 mmap 给用户态的内核内存（VM_PFNMAP|VM_IO），普通注册可能被拒 */
-		if (mc_host_register(h, len, MC_HOST_REGISTER_MAPPED) != 0 &&
-		    mc_host_register(h, len, MC_HOST_REGISTER_MAPPED | MC_HOST_REGISTER_IOMEMORY) !=
-			0) {
-			fprintf(stderr, "[cq  ] mcHostRegister(CQ %p, 0x%zx) 失败：MACA 不接受驱动的"
-				" CQ 映射，gpu-cq-dram 在这块卡上做不了\n", h, len);
+		/*
+		 * 这块是驱动 mmap 给用户态的内核内存（VM_PFNMAP|VM_IO），普通注册会被拒。
+		 * 标志位同 HIP：1 Portable，2 Mapped，4 IoMemory，8 ReadOnly。
+		 */
+		static const unsigned int flags[] = { 0x02, 0x06, 0x04, 0x0a, 0x0e, 0x00, 0x03 };
+		int rc[sizeof(flags) / sizeof(flags[0])];
+		unsigned k;
+
+		for (k = 0; k < sizeof(flags) / sizeof(flags[0]); k++) {
+			rc[k] = mc_host_register(h, len, flags[k]);
+			if (rc[k] == 0)
+				break;
+		}
+		if (k == sizeof(flags) / sizeof(flags[0])) {
+			fprintf(stderr, "[cq  ] mcHostRegister(CQ %p, 0x%zx) 每种标志都失败（", h, len);
+			for (k = 0; k < sizeof(flags) / sizeof(flags[0]); k++)
+				fprintf(stderr, "%s0x%x->%d", k ? " " : "", flags[k], rc[k]);
+			fprintf(stderr, "）：MACA 不接受驱动的 CQ 映射，gpu-cq-dram 做不了\n");
 			return -1;
 		}
+		DBG("[cq  ] mcHostRegister(CQ) 用标志 0x%x 成功\n", flags[k]);
 		c->cq_reg = h;
 		if (mc_get_device_ptr(&d, h, 0) != 0 || !d) {
 			fprintf(stderr, "[cq  ] mcHostGetDevicePointer(CQ) failed\n");
