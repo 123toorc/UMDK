@@ -77,56 +77,61 @@ def arrow(slide, x, y, w, h, color=BLUE):
 
 # ---------------- 第 1 页：测试流程 ----------------
 s = prs.slides.add_slide(BLANK)
-header(s, "UDMA 写 GPU 显存保序验证 —— 测试方法",
-       "问题：UDMA 把数据写进 GPU 显存，\u201c写完了\u201d的信号到达时，数据是否已经全部落地？")
+header(s, "UDMA 写 GPU 显存保序验证 —— 测试流程",
+       "问题：\u201c写完了\u201d的信号到达时，数据是否已经全部落进 GPU 显存？  校验：读整块数据逐字比对，任何一个字是旧的即判乱序")
 
-# 三步流程
-steps = [
-    ("① 写入", "UDMA 每轮把 8MB 数据\n写进 GPU 显存",
-     "每个 8 字节都带轮次编号\n旧数据一眼可辨"),
-    ("② 发信号", "用 3 种业界做法通知\n\u201c这一轮写完了\u201d",
-     "覆盖 GDR RDMA 与 IBGDA\n另设负对照验证检测有效"),
-    ("③ 立刻校验", "收到信号马上读\n整块 8MB 逐字比对",
-     "任何一个字是旧的\n即判为乱序"),
-]
-x0, y0, bw, bh, gap = Inches(0.6), Inches(1.4), Inches(3.75), Inches(1.95), Inches(0.5)
-for i, (t, main, note) in enumerate(steps):
-    x = x0 + i * (bw + gap)
-    box(s, x, y0, bw, bh, LIGHT, line=BLUE)
-    text(s, x, y0 + Inches(0.1), bw, Inches(0.45), t, size=20, color=BLUE, bold=True,
-         align=PP_ALIGN.CENTER)
-    text(s, x, y0 + Inches(0.55), bw, Inches(0.8), main.split("\n"), size=17, color=NAVY,
-         bold=True, align=PP_ALIGN.CENTER)
-    text(s, x, y0 + Inches(1.3), bw, Inches(0.6), note.split("\n"), size=13, color=GRAY,
-         align=PP_ALIGN.CENTER)
-    if i < 2:
-        arrow(s, x + bw + Inches(0.08), y0 + bh / 2 - Inches(0.2), gap - Inches(0.16),
-              Inches(0.4))
+UDMA_C = RGBColor(0x7F, 0x8C, 0x9D)
+CPU_C = BLUE
+GPU_C = GREEN
+NEG_C = ORANGE
+actor = {"U": UDMA_C, "C": CPU_C, "G": GPU_C, "X": NEG_C}
 
-# 四种信号方式
-ty = Inches(3.65)
-text(s, Inches(0.6), ty, Inches(12), Inches(0.4), "3 种通知方式 + 1 组负对照",
-     size=18, color=NAVY, bold=True)
-rows = [
-    ("负对照", "故意不等信号就去读", "验证检测手段确实能抓到错", ORANGE, ORANGE_BG),
-    ("CPU 读校验", "CPU 看到完成通知后，直接读显存", "GDR RDMA", BLUE, LIGHT),
-    ("CPU 门铃", "CPU 看到完成通知后，写门铃通知 GPU 去读", "GDR RDMA（NCCL 代理方式）", BLUE, LIGHT),
-    ("GPU 直接轮询", "数据后面紧跟一个标志位，GPU 自己盯着标志位", "IBGDA（NVSHMEM 方式）", BLUE, LIGHT),
+lanes = [
+    ("CPU-read", "GDR RDMA", BLUE, [
+        ("U", "UDMA\n写数据"), ("U", "硬件写\n完成通知"), ("C", "CPU\n看到完成通知"),
+        ("C", "CPU\n读显存校验")]),
+    ("CPU-write", "GDR RDMA\nNCCL 代理方式", BLUE, [
+        ("U", "UDMA\n写数据"), ("U", "硬件写\n完成通知"), ("C", "CPU\n看到完成通知"),
+        ("C", "CPU\n写门铃"), ("G", "GPU\n看到门铃"), ("G", "GPU\n读显存校验")]),
+    ("GPU-direct", "IBGDA\nNVSHMEM 方式", BLUE, [
+        ("U", "UDMA\n写数据"), ("U", "UDMA 紧接着\n写标志位"), ("G", "GPU\n看到标志位"),
+        ("G", "GPU\n读显存校验")]),
+    ("neg\n负对照", "验证检测有效", ORANGE, [
+        ("U", "UDMA\n写数据"), ("C", "CPU 不等通知\n立刻写门铃"), ("G", "GPU\n看到门铃"),
+        ("G", "GPU\n读显存校验"), ("X", "读到旧数据\n= 检测有效")]),
 ]
-ry, rh = ty + Inches(0.5), Inches(0.62)
-for i, (name, how, maps, fg, bg) in enumerate(rows):
-    y = ry + i * (rh + Inches(0.08))
-    box(s, Inches(0.6), y, Inches(2.4), rh, fg)
-    text(s, Inches(0.6), y, Inches(2.4), rh, name, size=17, color=WHITE, bold=True,
-         align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
-    box(s, Inches(3.1), y, Inches(9.65), rh, bg)
-    text(s, Inches(3.3), y, Inches(5.9), rh, how, size=15, color=NAVY,
+lx, lw = Inches(0.45), Inches(1.85)
+sx, sw, aw = Inches(2.5), Inches(1.53), Inches(0.24)
+y, lh, lg = Inches(1.35), Inches(1.05), Inches(0.22)
+for name, maps, col, steps in lanes:
+    box(s, lx, y, lw, lh, col)
+    text(s, lx, y + Inches(0.08), lw, Inches(0.55), name.split("\n"), size=17, color=WHITE,
+         bold=True, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+    text(s, lx, y + Inches(0.6), lw, Inches(0.42), maps.split("\n"), size=10,
+         color=RGBColor(0xE8, 0xEE, 0xF5), align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+    for k, (who, label) in enumerate(steps):
+        x = sx + k * (sw + aw)
+        c = actor[who]
+        box(s, x, y + Inches(0.08), sw, lh - Inches(0.16), c)
+        text(s, x, y + Inches(0.08), sw, lh - Inches(0.16), label.split("\n"), size=13,
+             color=WHITE, bold=True, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+        if k < len(steps) - 1:
+            arrow(s, x + sw + Inches(0.03), y + lh / 2 - Inches(0.12), aw - Inches(0.06),
+                  Inches(0.24), RGBColor(0xA6, 0xA6, 0xA6))
+    y += lh + lg
+
+# 图例 + 一句话区别
+ly = Inches(6.35)
+for lx2, who, label in ((0.45, "U", "网卡 UDMA 硬件"), (2.5, "C", "CPU"), (3.5, "G", "GPU")):
+    box(s, Inches(lx2), ly + Inches(0.06), Inches(0.32), Inches(0.24), actor[who])
+    text(s, Inches(lx2 + 0.38), ly, Inches(1.6), Inches(0.36), label, size=12, color=GRAY,
          anchor=MSO_ANCHOR.MIDDLE)
-    text(s, Inches(9.2), y, Inches(3.45), rh, maps, size=14, color=fg, bold=True,
-         align=PP_ALIGN.RIGHT, anchor=MSO_ANCHOR.MIDDLE)
-
-text(s, Inches(0.6), Inches(7.0), Inches(12.2), Inches(0.35),
-     "环境：MetaX GPU，PCIe Gen5 x16，UDMA 环回，约 50 GB/s 满带宽；每种方式连续跑 60 秒",
+text(s, Inches(4.6), ly - Inches(0.05), Inches(8.3), Inches(0.5),
+     [[("区别：", {"bold": True, "color": NAVY}),
+       ("CPU 自己读  /  CPU 通知 GPU 读  /  GPU 自己发现、自己读", {})]],
+     size=13, color=GRAY, anchor=MSO_ANCHOR.MIDDLE)
+text(s, Inches(0.45), Inches(6.95), Inches(12.4), Inches(0.35),
+     "环境：MetaX GPU，PCIe Gen5 x16，UDMA 环回，约 50 GB/s 满带宽；每种流程连续跑 60 秒，每轮 8MB",
      size=12, color=GRAY)
 
 # ---------------- 第 2 页：结论 ----------------
@@ -144,10 +149,10 @@ for c, h in zip(cols, heads):
          align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
     x += c
 data = [
-    ("负对照（不等信号）", "验证检测手段", "—", "抓到错 ✔ 检测有效", ORANGE, ORANGE_BG),
-    ("CPU 读校验", "GDR RDMA", "33.8 万", "0 错误 ✔", GREEN, GREEN_BG),
-    ("CPU 门铃", "GDR RDMA（NCCL 代理方式）", "89.5 万", "0 错误 ✔", GREEN, GREEN_BG),
-    ("GPU 直接轮询标志位", "IBGDA（NVSHMEM 方式）", "54.0 万", "0 错误 ✔", GREEN, GREEN_BG),
+    ("neg 负对照", "验证检测手段", "—", "抓到错 ✔ 检测有效", ORANGE, ORANGE_BG),
+    ("CPU-read", "GDR RDMA", "33.8 万", "0 错误 ✔", GREEN, GREEN_BG),
+    ("CPU-write", "GDR RDMA（NCCL 代理方式）", "89.5 万", "0 错误 ✔", GREEN, GREEN_BG),
+    ("GPU-direct", "IBGDA（NVSHMEM 方式）", "54.0 万", "0 错误 ✔", GREEN, GREEN_BG),
 ]
 for i, row in enumerate(data):
     y = ty + hh + Inches(0.06) + i * (rh + Inches(0.06))
