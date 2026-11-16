@@ -1,0 +1,138 @@
+#!/bin/bash
+# 一条龙跑完所有模式，最后打印汇总表。
+#
+#   sudo ./run_all.sh                 # 每个正式用例 10 分钟
+#   sudo DUR=60 ./run_all.sh          # 快速过一遍
+#   sudo CASES="neg-hbm gpu-flag-q8" ./run_all.sh   # 只跑指定用例
+#
+# 可选环境变量：
+#   DUR       正式用例每个跑多少秒（默认 600）
+#   NEG_DUR   负对照最多跑多少秒（默认 60；抓到 16 轮错误就提前结束）
+#   DEV EID GPU SIZE    透传给 -d -e -g -s
+#   PA        HBM 起始 PA（-p），dmesg 自动识别失败时用
+#   JFC_ID    gpu-cq-hbm 用的 JFC ID（-J）
+#   EXTRA     追加给每个用例的参数，比如 "-v"
+#   OUT       结果目录（默认 ./results/<时间>）
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN="$SCRIPT_DIR/udma_order_test"
+DUR="${DUR:-600}"
+NEG_DUR="${NEG_DUR:-60}"
+OUT="${OUT:-$SCRIPT_DIR/results/$(date +%Y%m%d-%H%M%S)}"
+
+# 名字 | 参数（不含时间）| 是否负对照
+ALL_CASES=(
+	"neg-dram|-m neg-dram|neg"
+	"neg-hbm|-m neg-hbm|neg"
+	"cpu-read|-m cpu-read|"
+	"cpu-db-dram-q8|-m cpu-db-dram -q 8|"
+	"cpu-db-hbm-q1|-m cpu-db-hbm|"
+	"cpu-db-hbm-q8|-m cpu-db-hbm -q 8|"
+	"gpu-cq-dram-q8|-m gpu-cq-dram -q 8|"
+	"gpu-cq-hbm-q1|-m gpu-cq-hbm|"
+	"gpu-cq-hbm-q8|-m gpu-cq-hbm -q 8|"
+	"gpu-flag-q1|-m gpu-flag -O 0|"
+	"gpu-flag-q8|-m gpu-flag -q 8 -O 0|"
+)
+
+if [ ! -x "$BIN" ]; then
+	echo "找不到 $BIN，先跑 ./build.sh" >&2
+	exit 1
+fi
+if [ "$(id -u)" != 0 ]; then
+	echo "需要 root（hbm_peek、dmesg）" >&2
+	exit 1
+fi
+if [ ! -e /dev/hbm_peek ]; then
+	insmod "$SCRIPT_DIR/hbm_peek.ko" || { echo "insmod hbm_peek.ko 失败" >&2; exit 1; }
+fi
+
+COMMON=()
+[ -n "${DEV:-}" ] && COMMON+=(-d "$DEV")
+[ -n "${EID:-}" ] && COMMON+=(-e "$EID")
+[ -n "${GPU:-}" ] && COMMON+=(-g "$GPU")
+[ -n "${SIZE:-}" ] && COMMON+=(-s "$SIZE")
+[ -n "${PA:-}" ] && COMMON+=(-p "$PA")
+[ -n "${JFC_ID:-}" ] && COMMON+=(-J "$JFC_ID")
+# shellcheck disable=SC2206
+[ -n "${EXTRA:-}" ] && COMMON+=($EXTRA)
+
+SEL=()
+for c in "${ALL_CASES[@]}"; do
+	name="${c%%|*}"
+	if [ -z "${CASES:-}" ] || [[ " $CASES " == *" $name "* ]]; then
+		SEL+=("$c")
+	fi
+done
+if [ ${#SEL[@]} -eq 0 ]; then
+	echo "CASES=\"$CASES\" 没匹配到任何用例，可选：" >&2
+	for c in "${ALL_CASES[@]}"; do echo "  ${c%%|*}" >&2; done
+	exit 1
+fi
+
+mkdir -p "$OUT"
+total=0
+for c in "${SEL[@]}"; do
+	[ "${c##*|}" = neg ] && total=$((total + NEG_DUR)) || total=$((total + DUR))
+done
+echo "共 ${#SEL[@]} 个用例，最长约 $((total / 60)) 分钟；日志在 $OUT"
+echo
+
+declare -A RES
+for c in "${SEL[@]}"; do
+	IFS='|' read -r name args kind <<<"$c"
+	secs=$DUR
+	[ "$kind" = neg ] && secs=$NEG_DUR
+	log="$OUT/$name.log"
+	# shellcheck disable=SC2086
+	cmd=("$BIN" $args -t "$secs" ${COMMON[@]+"${COMMON[@]}"})
+	printf '[%s] %-16s %-40s ' "$(date +%H:%M:%S)" "$name" "${cmd[*]:1}"
+	echo "# ${cmd[*]}" >"$log"
+	timeout --signal=INT --kill-after=30 $((secs + 180)) "${cmd[@]}" </dev/null >>"$log" 2>&1
+	rc=$?
+	line="$(grep '^RESULT ' "$log" | tail -1)"
+	if [ -n "$line" ]; then
+		RES[$name]="$line"
+		v="$(sed -n 's/.*verdict=\([A-Z_]*\).*/\1/p' <<<"$line")"
+		echo "$v"
+	else
+		if [ $rc -eq 124 ] || [ $rc -eq 130 ]; then
+			RES[$name]="ERROR timeout"
+		else
+			RES[$name]="ERROR rc=$rc"
+		fi
+		echo "${RES[$name]}  ($(grep -v '^#' "$log" | tail -1))"
+	fi
+	sleep 2
+done
+
+field() { sed -n "s/.* $2=\([^ ]*\).*/\1/p" <<<"$1"; }
+
+{
+	echo
+	echo "==================== 汇总  $(date '+%F %T') ===================="
+	printf '%-16s %-15s %12s %7s %8s %8s %8s %12s %12s %8s\n' \
+		case verdict rounds secs GB/s bad cqe_bad sig_avg_ns sig_max_ns base_ns
+	for c in "${SEL[@]}"; do
+		name="${c%%|*}"
+		r="${RES[$name]}"
+		if [[ "$r" == ERROR* ]]; then
+			printf '%-16s %-15s   见 %s\n' "$name" "$r" "$OUT/$name.log"
+			continue
+		fi
+		avg="$(field "$r" seen_avg_ns)"; [ -z "$avg" ] && avg="$(field "$r" rd_avg_ns)"
+		max="$(field "$r" seen_max_ns)"; [ -z "$max" ] && max="$(field "$r" rd_max_ns)"
+		base="$(field "$r" base_ns)"; [ "$base" = 0 ] && base=-
+		printf '%-16s %-15s %12s %7s %8s %8s %8s %12s %12s %8s\n' "$name" \
+			"$(field "$r" verdict)" "$(field "$r" rounds)" "$(field "$r" secs)" \
+			"$(field "$r" gbps)" "$(field "$r" bad)" "$(field "$r" cqe_bad)" "$avg" "$max" "$base"
+	done
+	echo
+	echo "怎么看："
+	echo "  neg-*      应为 DETECTOR_OK（负对照抓到旧数据）；DETECTOR_BLIND 时同类正式用例的 PASS 没有说服力"
+	echo "  其余用例   PASS = 全程没看到旧数据、CQE 也都对；FAIL 看对应日志里的 [gpu-stale]/[stale]/[cqe-bad]"
+	echo "  sig_*_ns   cpu-read 是看到 CQE 后第一次 BAR 读的延迟（应贴近 base_ns = 空闲读延迟）；"
+	echo "             cpu-db-* 是门铃 -> GPU 看到；gpu-cq-*/gpu-flag 是 post -> GPU 看到（含传输）"
+	echo "  ERROR      多半是该模式在这张卡上起不来（MACA 不收 DRAM CQ、没有 STARS/CCU/UCP 号段等），看日志末尾"
+} | tee "$OUT/summary.txt"

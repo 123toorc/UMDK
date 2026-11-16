@@ -144,6 +144,8 @@ struct opts {
 	int gpu;
 	uint64_t size;
 	uint64_t iters;
+	int iters_set;
+	uint64_t secs;     /* -t：跑这么多秒（到时不再发新 WR） */
 	uint32_t slots;
 	uint64_t win;
 	int win_set;
@@ -290,6 +292,15 @@ static inline void cmo_line(const volatile void *p)
 #endif
 
 static uint64_t g_hz;
+static int g_dbg;
+
+#define DBG(...) do { if (g_dbg) printf(__VA_ARGS__); } while (0)
+
+/* 每种逐条明细（stale / gpu-stale / cqe-bad / cqe-ooo）最多打印几条 */
+static int detail_cap(void)
+{
+	return g_dbg ? MAX_DETAIL : 3;
+}
 
 static inline uint64_t t2ns(uint64_t t)
 {
@@ -309,7 +320,7 @@ static int timer_selfcheck(void)
 	uint64_t t0, t1, ov = ~0ULL, ref_ns, our_ns;
 	double err;
 
-	printf("[time] cntfrq=%" PRIu64 " Hz -> 分辨率 %.1f ns/tick\n", g_hz, 1e9 / (double)g_hz);
+	DBG("[time] cntfrq=%" PRIu64 " Hz -> 分辨率 %.1f ns/tick\n", g_hz, 1e9 / (double)g_hz);
 	for (int k = 0; k < 10000; k++) {
 		uint64_t x = ticks(), d;
 
@@ -317,7 +328,7 @@ static int timer_selfcheck(void)
 		if (d < ov)
 			ov = d;
 	}
-	printf("[time] 计时开销 %" PRIu64 " ns（测量下限）\n", t2ns(ov));
+	DBG("[time] 计时开销 %" PRIu64 " ns（测量下限）\n", t2ns(ov));
 
 	clock_gettime(CLOCK_MONOTONIC, &a);
 	t0 = ticks();
@@ -327,7 +338,7 @@ static int timer_selfcheck(void)
 	ref_ns = (uint64_t)(b.tv_sec - a.tv_sec) * 1000000000ULL + (b.tv_nsec - a.tv_nsec);
 	our_ns = t2ns(t1 - t0);
 	err = 100.0 * ((double)our_ns - (double)ref_ns) / (double)ref_ns;
-	printf("[time] 对 100ms 比对 CLOCK_MONOTONIC：本计数器 %" PRIu64 "ns vs %" PRIu64
+	DBG("[time] 对 100ms 比对 CLOCK_MONOTONIC：本计数器 %" PRIu64 "ns vs %" PRIu64
 	       "ns，偏差 %.3f%%\n", our_ns, ref_ns, err);
 	if (err > 1.0 || err < -1.0) {
 		fprintf(stderr, "[time] FAIL：计数器频率不可信，读延迟数据没有意义\n");
@@ -451,7 +462,7 @@ static uint64_t pa_from_dmesg(const struct ctx *c)
 	}
 	pclose(f);
 	if (found)
-		printf("[pa  ] 自动识别：gpu_va=%p -> PA 0x%" PRIx64 "（来自 dmesg GPU-TRACE）\n",
+		DBG("[pa  ] 自动识别：gpu_va=%p -> PA 0x%" PRIx64 "（来自 dmesg GPU-TRACE）\n",
 		       c->hbm, found);
 	return found;
 }
@@ -465,6 +476,10 @@ static int open_window(struct ctx *c, const struct opts *o, uint64_t off, uint64
 
 	if (!base)
 		base = pa_from_dmesg(c);
+	if (!base && !isatty(STDIN_FILENO)) {
+		fprintf(stderr, "[pa  ] 自动识别 HBM PA 失败，且不是交互终端：用 -p 指定\n");
+		return -1;
+	}
 	if (!base) {
 		printf("\n自动识别失败。手工查：\n"
 		       "  dmesg | grep 'GPU-TRACE] pin OK' | tail -1\n"
@@ -500,7 +515,7 @@ static int open_window(struct ctx *c, const struct opts *o, uint64_t off, uint64
 	}
 	c->win_len = len;
 	c->win_hbm_off = off;
-	printf("[win ] HBM 缓冲区偏移 0x%" PRIx64 " 起 0x%" PRIx64 " 字节 -> PA 0x%" PRIx64
+	DBG("[win ] HBM 缓冲区偏移 0x%" PRIx64 " 起 0x%" PRIx64 " 字节 -> PA 0x%" PRIx64
 	       " -> CPU uva %p（Device-nGnRE%s）\n",
 	       off, len, (uint64_t)w.pa, (void *)c->win, writable ? "，可写" : "");
 	return 0;
@@ -663,7 +678,7 @@ static int create_hbm_jfc(struct ctx *c, const struct opts *o)
 		fprintf(stderr, "[jfc ] urma_active_jfc failed（看 dmesg）\n");
 		return -1;
 	}
-	printf("[jfc ] id=%u type=%s CQ 在 HBM：PA 0x%" PRIx64 " / CPU uva %p / 传给驱动 0x%"
+	DBG("[jfc ] id=%u type=%s CQ 在 HBM：PA 0x%" PRIx64 " / CPU uva %p / 传给驱动 0x%"
 	       PRIx64 "\n", id, c->jfc_ucp ? "UCP" : "STARS/CCU", pa, va, base);
 	return 0;
 }
@@ -719,7 +734,7 @@ static int setup_jetty(struct ctx *c, const struct opts *o)
 	c->tjetty = urma_import_jetty(c->uctx, &rj, &token);
 	if (!c->tjetty || urma_bind_jetty(c->jetty, c->tjetty) != URMA_SUCCESS)
 		return -1;
-	printf("[urma] jetty id=%u loopback bound\n", c->jetty->jetty_id.id);
+	DBG("[urma] jetty id=%u loopback bound\n", c->jetty->jetty_id.id);
 	return 0;
 }
 
@@ -768,9 +783,9 @@ static int setup(struct ctx *c, const struct opts *o)
 		fprintf(stderr, "import_seg failed\n");
 		return -1;
 	}
-	printf("[mem ] src  DDR  va=%p  size=%u x 0x%" PRIx64 " + flag 0x%lx\n", c->src,
+	DBG("[mem ] src  DDR  va=%p  size=%u x 0x%" PRIx64 " + flag 0x%lx\n", c->src,
 	       o->slots, o->size, FLAG_BYTES);
-	printf("[mem ] HBM  GPU  va=%p  size=%u x 0x%" PRIx64 " + aux 0x%lx（aux 偏移 0x%"
+	DBG("[mem ] HBM  GPU  va=%p  size=%u x 0x%" PRIx64 " + aux 0x%lx（aux 偏移 0x%"
 	       PRIx64 "）\n", c->hbm, o->qdepth, o->size, AUX_BYTES, c->aux_off);
 
 	if (mi->win == WIN_TAIL && open_window(c, o, o->size - o->win, o->win, 0) != 0)
@@ -885,7 +900,7 @@ static int wait_cqe(struct ctx *c, struct stats *st, uint64_t want)
 			}
 			if (st && cr.user_ctx != want) {
 				st->cqe_ooo++;
-				if (st->detail++ < MAX_DETAIL)
+				if (st->detail++ < detail_cap())
 					printf("  [cqe-ooo] want WR %" PRIu64 " got WR %" PRIu64 "\n",
 					       want, cr.user_ctx);
 			}
@@ -971,7 +986,7 @@ static int cq_calibrate(struct ctx *c, const struct opts *o)
 	c->cq_n = 0;
 	cq_advance(c);
 	cq_advance(c);
-	printf("[cq  ] CQE 大小 %u 字节，%u 项，GPU 从第 %u 项开始看\n", c->cq_stride, c->cq_cnt,
+	DBG("[cq  ] CQE 大小 %u 字节，%u 项，GPU 从第 %u 项开始看\n", c->cq_stride, c->cq_cnt,
 	       c->cq_n);
 	return 0;
 }
@@ -1002,10 +1017,10 @@ static int setup_cq(struct ctx *c, const struct opts *o)
 	if (urma_get_jfc_opt(c->jfc, URMA_JFC_DEPTH, &depth, sizeof(depth)) == URMA_SUCCESS &&
 	    depth && !(depth & (depth - 1))) {
 		if (depth != expect)
-			printf("[cq  ] 驱动报告 CQ 深度 %u（申请 %u），按驱动的来\n", depth, expect);
+			DBG("[cq  ] 驱动报告 CQ 深度 %u（申请 %u），按驱动的来\n", depth, expect);
 		c->cq_cnt = depth;
 	} else {
-		printf("[cq  ] 读不到 CQ 深度，按申请的 %u 算\n", expect);
+		DBG("[cq  ] 读不到 CQ 深度，按申请的 %u 算\n", expect);
 		c->cq_cnt = expect;
 	}
 
@@ -1037,7 +1052,7 @@ static int setup_cq(struct ctx *c, const struct opts *o)
 		}
 		c->cq_gpu = (uint64_t)(uintptr_t)d;
 	}
-	printf("[cq  ] CQ host=%p gpu=0x%" PRIx64 " sw_db=%p\n", (void *)c->cq_host, c->cq_gpu,
+	DBG("[cq  ] CQ host=%p gpu=0x%" PRIx64 " sw_db=%p\n", (void *)c->cq_host, c->cq_gpu,
 	       (void *)c->cq_db);
 	return 0;
 }
@@ -1053,7 +1068,7 @@ static int cq_consume(struct ctx *c, struct stats *st, uint64_t i)
 	udl = cqe_dw(c, n, c->cq_stride, CQE_UDL_DW);
 	if ((dw0 >> CQE_STATUS_SHIFT) || udl != (uint32_t)i) {
 		st->cqe_ooo++;
-		if (st->detail++ < MAX_DETAIL)
+		if (st->detail++ < detail_cap())
 			printf("  [cqe-bad] host: CQ[%u] status=%u user_data=0x%08x want WR %" PRIu64
 			       "\n", n, dw0 >> CQE_STATUS_SHIFT, udl, i);
 	}
@@ -1100,7 +1115,7 @@ static int setup_gpu_checker(struct ctx *c, const struct opts *o)
 	if (gpu_checker_start(&a) != 0)
 		return -1;
 
-	printf("[gpu ] 常驻校验算子已启动：%u blocks x %u threads，ctrl=%p dctrl=%p\n"
+	DBG("[gpu ] 常驻校验算子已启动：%u blocks x %u threads，ctrl=%p dctrl=%p\n"
 	       "[gpu ] 每轮校验 %u 个 8B 字（区域内偏移 0x%" PRIx64 " 起%s），Q=%u 个区域\n",
 	       CHECK_BLOCKS, CHECK_THREADS, (void *)c->ctrl, c->dctrl, a.nwords,
 	       o->size - o->win, o->win == o->size ? "，即整个区域" : "", o->qdepth);
@@ -1180,7 +1195,7 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 
 		if ((dw0 >> CQE_STATUS_SHIFT) || udl != (uint32_t)i) {
 			st->cqe_ooo++;
-			if (st->detail++ < MAX_DETAIL)
+			if (st->detail++ < detail_cap())
 				printf("  [cqe-bad] gpu: status=%u user_data=0x%08x want WR %" PRIu64
 				       "\n", dw0 >> CQE_STATUS_SHIFT, udl, i);
 		}
@@ -1218,7 +1233,7 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 
 		st->gpu_bad_rounds++;
 		st->gpu_bad_words += bad;
-		if (st->detail++ < MAX_DETAIL)
+		if (st->detail++ < detail_cap())
 			printf("  [gpu-stale] iter=%" PRIu64 " region=%u slot=%u bad_words=%" PRIu64
 			       " first_off=0x%x got=0x%016" PRIx64 " (tag=%" PRIu64 " want_tag=%u)"
 			       " lat=%" PRIu64 "ns\n", i, region, slot, bad, blk[BLK_OFF], got,
@@ -1245,7 +1260,7 @@ static void record(struct stats *st, uint64_t i, uint64_t off, uint64_t want, ui
 	if (ns > st->max_ns)
 		st->max_ns = ns;
 
-	if (st->detail++ >= MAX_DETAIL)
+	if (st->detail++ >= detail_cap())
 		return;
 	if ((first & IDX_MASK) == (want & IDX_MASK) && (first >> TAG_SHIFT) >= 1 &&
 	    (first >> TAG_SHIFT) <= slots)
@@ -1332,14 +1347,14 @@ static int calibrate(struct ctx *c, const struct opts *o)
 		uint64_t want = expect_word(slot, c->win_hbm_off + off[k]);
 		uint64_t u = c->win[off[k] / 8], kv = kread(c, off[k]);
 
-		printf("[cal ] off=0x%" PRIx64 " want=0x%016" PRIx64 " mmap=0x%016" PRIx64
+		DBG("[cal ] off=0x%" PRIx64 " want=0x%016" PRIx64 " mmap=0x%016" PRIx64
 		       " readq=0x%016" PRIx64 "\n", c->win_hbm_off + off[k], want, u, kv);
 		if (u != want || kv != want) {
 			fprintf(stderr, "[cal ] FAIL：窗口内容与 UDMA 写入不符 —— PA 填错或 HBM 不连续，停止\n");
 			return -1;
 		}
 	}
-	printf("[cal ] PASS：窗口 PA 正确\n");
+	DBG("[cal ] PASS：窗口 PA 正确\n");
 
 	/* 没有 UDMA 流量时的 BAR 读延迟，作为“数据已落地”的参照。 */
 	{
@@ -1356,7 +1371,7 @@ static int calibrate(struct ctx *c, const struct opts *o)
 				min = ns;
 		}
 		c->rd_base_ns = min;
-		printf("[base] 空闲 BAR 读延迟 min=%" PRIu64 "ns avg=%" PRIu64 "ns（无 UDMA 流量）\n",
+		DBG("[base] 空闲 BAR 读延迟 min=%" PRIu64 "ns avg=%" PRIu64 "ns（无 UDMA 流量）\n",
 		       min, sum / RD_BASE_SAMPLES);
 	}
 	return 0;
@@ -1364,66 +1379,95 @@ static int calibrate(struct ctx *c, const struct opts *o)
 
 /* ---------------- 主循环 ---------------- */
 
-static void print_gpu_result(const struct ctx *c, const struct opts *o, const struct stats *st)
+static const char *verdict_of(const struct opts *o, const struct stats *st)
+{
+	const struct mode_info *mi = &modes[o->mode];
+
+	if (mi->neg)
+		return st->gpu_bad_rounds ? "DETECTOR_OK" : "DETECTOR_BLIND";
+	if (o->mode == M_CPU_READ)
+		return st->stale || st->cqe_ooo ? "FAIL" : "PASS";
+	return st->gpu_bad_rounds || st->cqe_ooo ? "FAIL" : "PASS";
+}
+
+static void print_gpu_result(const struct opts *o, const struct stats *st)
 {
 	const struct mode_info *mi = &modes[o->mode];
 	const char *sig = mi->db == DB_NONE ? "post->seen    " : "doorbell->seen";
 
-	(void)c;
-	printf("gpu rounds        %" PRIu64 "\n", st->gpu_rounds);
-	printf("gpu bad rounds    %" PRIu64 "  (bad words total %" PRIu64 ")\n",
-	       st->gpu_bad_rounds, st->gpu_bad_words);
-	printf("gpu check lat     avg=%" PRIu64 " max=%" PRIu64 " ns  (delay D=%" PRIu64 "ns)\n",
-	       st->gpu_rounds ? st->gpu_lat_sum / st->gpu_rounds : 0, st->gpu_lat_max,
-	       o->delay_ns);
-	printf("%s    min=%" PRIu64 " avg=%" PRIu64 " max=%" PRIu64 " ns  (cache maint %s)\n",
+	printf("gpu bad rounds    %" PRIu64 " / %" PRIu64 "  (bad words total %" PRIu64 ")\n",
+	       st->gpu_bad_rounds, st->gpu_rounds, st->gpu_bad_words);
+	printf("%s    min=%" PRIu64 " avg=%" PRIu64 " max=%" PRIu64 " ns\n",
 	       sig, st->seen_min, st->gpu_rounds ? st->seen_sum / st->gpu_rounds : 0,
-	       st->seen_max, o->cmo ? "on" : "off");
+	       st->seen_max);
 	printf("%s    <1us %" PRIu64 " | <2us %" PRIu64 " | <5us %" PRIu64 " | <20us %" PRIu64
 	       " | <100us %" PRIu64 " | >=100us %" PRIu64 "\n", sig, st->seen_bucket[0],
 	       st->seen_bucket[1], st->seen_bucket[2], st->seen_bucket[3], st->seen_bucket[4],
 	       st->seen_bucket[5]);
+	DBG("gpu check lat     avg=%" PRIu64 " max=%" PRIu64 " ns  (delay D=%" PRIu64
+	    "ns, cache maint %s)\n", st->gpu_rounds ? st->gpu_lat_sum / st->gpu_rounds : 0,
+	    st->gpu_lat_max, o->delay_ns, o->cmo ? "on" : "off");
 	if (mi->db != DB_NONE)
-		printf("                  门铃之后至少这么久 GPU 才开始读，是这个模式的盲区上界\n");
+		DBG("                  门铃之后至少这么久 GPU 才开始读，是这个模式的盲区上界\n");
 	else
-		printf("                  从发出 WR 算起，含传输时间；GPU 轮询的是本模式的信号本身\n");
+		DBG("                  从发出 WR 算起，含传输时间；GPU 轮询的是本模式的信号本身\n");
 	if (st->gpu_bad_rounds)
-		printf("bad words/round   %.1f / %u（每轮校验的字数）\n",
+		printf("bad words/round   %.1f / %u\n",
 		       (double)st->gpu_bad_words / st->gpu_bad_rounds, (unsigned)(o->win / 8));
 	if (mi->neg)
 		printf("verdict           %s\n",
-		       st->gpu_bad_rounds ? "DETECTOR WORKS (negative control caught stale data)"
-					  : "DETECTOR BLIND — 负对照都测不出，正式结果无意义");
+		       st->gpu_bad_rounds ? "DETECTOR_OK：负对照抓到了旧数据，检测器有效"
+					  : "DETECTOR_BLIND：负对照都测不出，正式结果无意义");
 	else
 		printf("verdict           %s\n",
 		       st->gpu_bad_rounds || st->cqe_ooo
-			   ? "ORDER VIOLATION: GPU 看到信号时读到旧数据，或 CQE 不符"
-			   : "no violation observed (先确认对应的 neg 能报错)");
+			   ? "FAIL：GPU 看到信号时读到旧数据，或 CQE 不符"
+			   : "PASS：没观察到违例");
 }
 
-static void print_cpu_result(const struct ctx *c, const struct opts *o, const struct stats *st)
+static void print_cpu_result(const struct ctx *c, const struct stats *st)
 {
-	printf("checked iters     %" PRIu64 "\n", st->checked);
-	printf("stale first-read  %" PRIu64 "  (never correct within 100ms: %" PRIu64 ")\n",
-	       st->stale, st->never);
-	printf("stale duration    <1us %" PRIu64 " | <10us %" PRIu64 " | <100us %" PRIu64
-	       " | <1ms %" PRIu64 " | <100ms %" PRIu64 " | never %" PRIu64 "\n",
-	       st->bucket[0], st->bucket[1], st->bucket[2], st->bucket[3], st->bucket[4],
-	       st->bucket[5]);
-	printf("max stale         %" PRIu64 " ns\n", st->max_ns);
+	printf("stale first-read  %" PRIu64 " / %" PRIu64 "  (never correct within 100ms: %"
+	       PRIu64 ")\n", st->stale, st->checked, st->never);
+	DBG("stale duration    <1us %" PRIu64 " | <10us %" PRIu64 " | <100us %" PRIu64
+	    " | <1ms %" PRIu64 " | <100ms %" PRIu64 " | never %" PRIu64 "\n",
+	    st->bucket[0], st->bucket[1], st->bucket[2], st->bucket[3], st->bucket[4],
+	    st->bucket[5]);
+	if (st->stale)
+		printf("max stale         %" PRIu64 " ns\n", st->max_ns);
 	printf("first-read lat    base=%" PRIu64 "ns  min=%" PRIu64 " avg=%" PRIu64 " max=%" PRIu64
-	       " ns  (delay D=%" PRIu64 "ns)\n", c->rd_base_ns, st->rd_min,
-	       st->rd_n ? st->rd_sum / st->rd_n : 0, st->rd_max, o->delay_ns);
+	       " ns\n", c->rd_base_ns, st->rd_min, st->rd_n ? st->rd_sum / st->rd_n : 0,
+	       st->rd_max);
 	printf("first-read dist   <1us %" PRIu64 " | <2us %" PRIu64 " | <5us %" PRIu64
 	       " | <20us %" PRIu64 " | <100us %" PRIu64 " | >=100us %" PRIu64 "\n",
 	       st->rd_bucket[0], st->rd_bucket[1], st->rd_bucket[2], st->rd_bucket[3],
 	       st->rd_bucket[4], st->rd_bucket[5]);
-	printf("                  读回的值总是正确不代表保序：PCIe 不许读越过前面的 posted 写，\n"
-	       "                  数据仍在飞时这次读会被排在写后面。first-read 明显高于 base\n"
-	       "                  就说明信号可见时数据还没落地，只是 CPU 的读把它推了过去。\n"
-	       "                  用 -D 扫描：latency 回落到 base 的那个 D 即真实提前量。\n");
+	DBG("                  读回的值总是正确不代表保序：PCIe 不许读越过前面的 posted 写，\n"
+	    "                  数据仍在飞时这次读会被排在写后面。first-read 明显高于 base\n"
+	    "                  就说明信号可见时数据还没落地，只是 CPU 的读把它推了过去。\n"
+	    "                  用 -D 扫描：latency 回落到 base 的那个 D 即真实提前量。\n");
 	printf("verdict           %s\n",
-	       st->stale ? "ORDER VIOLATION OBSERVED" : "no stale value seen (see first-read lat)");
+	       st->stale || st->cqe_ooo ? "FAIL：读到旧值或 CQE 不符"
+					: "PASS：没读到旧值（再看 first-read 是否贴近 base）");
+}
+
+/* 一行汇总，供 run_all.sh 收集 */
+static void print_result_line(const struct ctx *c, const struct opts *o, const struct stats *st,
+			      uint64_t done, uint64_t elapsed_ns)
+{
+	const struct mode_info *mi = &modes[o->mode];
+	int cpu = o->mode == M_CPU_READ;
+	uint64_t n = cpu ? st->rd_n : st->gpu_rounds;
+	uint64_t sum = cpu ? st->rd_sum : st->seen_sum;
+
+	printf("RESULT mode=%s q=%u O=%d rounds=%" PRIu64 " secs=%.0f gbps=%.2f bad=%" PRIu64
+	       " cqe_bad=%" PRIu64 " %s_avg_ns=%" PRIu64 " %s_max_ns=%" PRIu64 " base_ns=%" PRIu64
+	       " verdict=%s\n",
+	       mi->name, o->qdepth, o->mode == M_GPU_FLAG ? o->flag_order : -1, done,
+	       elapsed_ns / 1e9, elapsed_ns ? (double)done * o->size / elapsed_ns : 0.0,
+	       cpu ? st->stale : st->gpu_bad_rounds, st->cqe_ooo,
+	       cpu ? "rd" : "seen", n ? sum / n : 0, cpu ? "rd" : "seen",
+	       cpu ? st->rd_max : st->seen_max, cpu ? c->rd_base_ns : 0, verdict_of(o, st));
 }
 
 static int run(struct ctx *c, const struct opts *o)
@@ -1432,28 +1476,33 @@ static int run(struct ctx *c, const struct opts *o)
 	struct stats st;
 	uint64_t t_start = ticks();
 	uint64_t avg_wait, elapsed_ns;
-	uint64_t done = 0, posted = 0;
+	uint64_t done = 0, posted = 0, limit = o->iters;
 
 	memset(&st, 0, sizeof(st));
 	if (o->mode == M_CPU_READ && calibrate(c, o) != 0)
 		return -1;
+	t_start = ticks();
 
 	/*
 	 * 流水线深度 Q：第 i 轮先补发第 i+Q-1 个 WR，再处理第 i 轮。
 	 * 校验第 i 轮时 i+1..i+Q-1 仍在写别的区域，链路不空闲。
 	 * 第 i+Q-1 个 WR 的区域就是上一轮刚校验完的那个，不会踩到正在校验的区域。
 	 * Q=1 时退化为：发一个、等信号、校验。
+	 * -t 到时后不再发新的 WR，已发出的照常校验完，所以每个 WR 都被检查过。
 	 */
-	for (; posted + 1 < o->qdepth && posted < o->iters; posted++)
+	for (; posted + 1 < o->qdepth && posted < limit; posted++)
 		if (post_round(c, o, posted) != 0)
 			return -1;
 
-	for (uint64_t i = 0; i < o->iters; i++) {
+	for (uint64_t i = 0; i < limit; i++) {
 		uint32_t slot = (uint32_t)(i % o->slots);
 		uint32_t region = (uint32_t)(i % o->qdepth);
 		uint64_t t0 = ticks();
 
-		if (posted < o->iters) {
+		if (o->secs && limit > posted &&
+		    t2ns(t0 - t_start) >= o->secs * 1000000000ULL)
+			limit = posted > i ? posted : i + 1;
+		if (posted < limit) {
 			if (post_round(c, o, posted) != 0)
 				return -1;
 			posted++;
@@ -1491,49 +1540,48 @@ static int run(struct ctx *c, const struct opts *o)
 		}
 		done = i + 1;
 
-		/* 负对照只要证明检测器能抓到，攒够几条明细就收工。 */
+		/* 负对照只要证明检测器能抓到，攒够几条就收工。 */
 		if (mi->neg && st.gpu_bad_rounds >= MAX_DETAIL) {
-			printf("\n[neg ] 已抓到 %" PRIu64 " 轮错误，提前结束\n", st.gpu_bad_rounds);
+			DBG("\n[neg ] 已抓到 %" PRIu64 " 轮错误，提前结束\n", st.gpu_bad_rounds);
 			break;
 		}
 
-		if ((i + 1) % PROGRESS_EVERY == 0) {
+		if (g_dbg && (i + 1) % PROGRESS_EVERY == 0) {
 			if (o->mode == M_CPU_READ)
-				printf("\r[prog] %" PRIu64 "/%" PRIu64 "  stale=%" PRIu64
-				       "  first-read avg=%" PRIu64 "ns   ", i + 1, o->iters,
-				       st.stale, st.rd_n ? st.rd_sum / st.rd_n : 0);
+				printf("\r[prog] %" PRIu64 "  stale=%" PRIu64 "  first-read avg=%"
+				       PRIu64 "ns   ", i + 1, st.stale,
+				       st.rd_n ? st.rd_sum / st.rd_n : 0);
 			else
-				printf("\r[prog] %" PRIu64 "/%" PRIu64 "  gpu bad rounds=%" PRIu64
-				       "   ", i + 1, o->iters, st.gpu_bad_rounds);
+				printf("\r[prog] %" PRIu64 "  gpu bad rounds=%" PRIu64 "   ", i + 1,
+				       st.gpu_bad_rounds);
 			fflush(stdout);
 		}
 	}
 
 	avg_wait = done ? st.wait_ns_sum / done : 0;
 	elapsed_ns = t2ns(ticks() - t_start);
-	printf("\n\n========== result: mode=%s size=0x%" PRIx64 " win=0x%" PRIx64 " Q=%u iters=%"
-	       PRIu64 "/%" PRIu64 " ==========\n", mi->name, o->size, o->win, o->qdepth, done,
-	       o->iters);
-	printf("mode              %s\n", mi->desc);
+	DBG("\n");
+	printf("---- %s  Q=%u  size=0x%" PRIx64 "  rounds=%" PRIu64 "  %.1f s  %.2f GB/s",
+	       mi->name, o->qdepth, o->size, done, elapsed_ns / 1e9,
+	       elapsed_ns ? (double)done * o->size / elapsed_ns : 0.0);
 	if (o->mode == M_GPU_FLAG)
-		printf("flag WR order     %d（数据 WR order=%d）\n", o->flag_order, o->order);
-	printf("elapsed           %.3f s", elapsed_ns / 1e9);
-	if (mi->cqe_first)
-		printf(", avg signal wait %" PRIu64 " ns", avg_wait);
+		printf("  flag order=%d", o->flag_order);
 	printf("\n");
+	DBG("mode              %s\n", mi->desc);
+	if (mi->cqe_first)
+		DBG("avg signal wait   %" PRIu64 " ns (data order=%d)\n", avg_wait, o->order);
 	if (avg_wait && o->qdepth == 1)
-		printf("implied rate      %.2f GB/s (order=%d)  <- 远低于 lspci LnkSta 说明\n"
-		       "                  这是个余量很大的慢工况，测不出窗口不代表保序\n",
-		       (double)o->size / avg_wait, o->order);
-	if (elapsed_ns)
-		printf("throughput        %.2f GB/s 含校验时间 (order=%d)\n",
-		       (double)done * o->size / elapsed_ns, o->order);
-	printf("cqe out-of-order  %" PRIu64 "\n", st.cqe_ooo);
+		DBG("implied rate      %.2f GB/s  <- 远低于 lspci LnkSta 说明这是余量很大的慢工况\n",
+		    (double)o->size / avg_wait);
+	if (st.cqe_ooo || g_dbg)
+		printf("cqe bad/ooo       %" PRIu64 "\n", st.cqe_ooo);
 
 	if (o->mode == M_CPU_READ)
-		print_cpu_result(c, o, &st);
+		print_cpu_result(c, &st);
 	else
-		print_gpu_result(c, o, &st);
+		print_gpu_result(o, &st);
+	print_result_line(c, o, &st, done, elapsed_ns);
+	fflush(stdout);
 	return 0;
 }
 
@@ -1576,13 +1624,16 @@ static void usage(const char *p)
 {
 	printf("usage: %s [-m mode] [-d dev] [-e eid] [-g gpu] [-s size] [-n iters] [-k slots]\n"
 	       "          [-w win] [-q depth] [-p base_pa] [-D delay_ns] [-o order] [-O order]\n"
-	       "          [-J jfc_id] [-C]\n\n", p);
+	       "          [-J jfc_id] [-t secs] [-C] [-v]\n\n", p);
 	printf("  -m 模式（默认 cpu-read）：\n");
 	for (int m = 0; m < M_NR; m++)
 		printf("     %-12s %s%s%s%s\n", modes[m].name, modes[m].desc,
 		       modes[m].alias ? "（旧名 " : "", modes[m].alias ? modes[m].alias : "",
 		       modes[m].alias ? "）" : "");
 	printf("\n"
+	       "  -n  轮数（默认 100000）\n"
+	       "  -t  按时间跑：到时不再发新 WR，已发出的校验完再退出（不给 -n 就不限轮数）\n"
+	       "  -v  调试输出：初始化细节、进度、最多 16 条逐条明细（默认只打 3 条）\n"
 	       "  -s  每轮数据大小，4K 整数倍（默认 8M）\n"
 	       "  -w  检查窗口 = 每个区域最后 W 字节，4K 整数倍\n"
 	       "      GPU 校验默认整个区域（无序写下尾部不一定最后到）；cpu-read 默认 64K\n"
@@ -1619,13 +1670,15 @@ static int parse(int argc, char **argv, struct opts *o)
 	o->qdepth = 1;
 	o->jfc_id = -1;
 	o->mode = M_CPU_READ;
-	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:q:p:D:o:O:J:m:Ch")) != -1) {
+	while ((ch = getopt(argc, argv, "d:e:g:s:n:k:w:q:p:D:o:O:J:m:t:Cvh")) != -1) {
 		switch (ch) {
 		case 'd': o->dev = optarg; break;
 		case 'e': o->eid = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 'g': o->gpu = atoi(optarg); break;
 		case 's': o->size = strtoull(optarg, NULL, 0); break;
-		case 'n': o->iters = strtoull(optarg, NULL, 0); break;
+		case 'n': o->iters = strtoull(optarg, NULL, 0); o->iters_set = 1; break;
+		case 't': o->secs = strtoull(optarg, NULL, 0); break;
+		case 'v': g_dbg = 1; break;
 		case 'k': o->slots = (uint32_t)strtoul(optarg, NULL, 0); break;
 		case 'w': o->win = strtoull(optarg, NULL, 0); o->win_set = 1; break;
 		case 'q': o->qdepth = (uint32_t)strtoul(optarg, NULL, 0); break;
@@ -1655,6 +1708,8 @@ static int parse(int argc, char **argv, struct opts *o)
 	    o->slots > 0xffff || o->size > 0xffffffffULL || o->order < 0 || o->order > 2 ||
 	    o->flag_order < 0 || o->flag_order > 2)
 		return -1;
+	if (o->secs && !o->iters_set)
+		o->iters = UINT64_MAX;
 	if (o->win > o->size || (o->mode != M_CPU_READ && !o->win_set))
 		o->win = o->size;
 	/* 区域 r 上一轮的内容来自第 i-Q 个 WR，Q < K 保证它的 slot 与本轮不同。 */
@@ -1681,10 +1736,10 @@ int main(int argc, char **argv)
 	}
 	g_hz = tick_hz();
 	c.cmo = o.cmo;
-	printf("=== udma_order_test mode=%s dev=%s eid=%u gpu=%d size=0x%" PRIx64 " K=%u win=0x%"
-	       PRIx64 " Q=%u iters=%" PRIu64 " order=%d ===\n", modes[o.mode].name, o.dev, o.eid,
-	       o.gpu, o.size, o.slots, o.win, o.qdepth, o.iters, o.order);
-	printf("[mode] %s\n", modes[o.mode].desc);
+	DBG("=== udma_order_test mode=%s dev=%s eid=%u gpu=%d size=0x%" PRIx64 " K=%u win=0x%"
+	    PRIx64 " Q=%u iters=%" PRIu64 " secs=%" PRIu64 " order=%d ===\n", modes[o.mode].name,
+	    o.dev, o.eid, o.gpu, o.size, o.slots, o.win, o.qdepth, o.iters, o.secs, o.order);
+	DBG("[mode] %s\n", modes[o.mode].desc);
 
 	if (timer_selfcheck() != 0)
 		return 1;

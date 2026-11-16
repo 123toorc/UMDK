@@ -54,11 +54,6 @@ gcc -O2 -Wall -o udma_order_test udma_order_test.c gpu_checker.o \
 
 echo
 echo "[done]"
-echo "  insmod hbm_peek.ko            # cpu-read、cpu-db-hbm、neg-hbm、gpu-cq-hbm 需要"
-echo "  ./udma_order_test -h          # 列出全部模式"
-echo "  ./udma_order_test -m neg-hbm  # 先验证检测器有效（盲区最小的负对照）"
-echo "  ./udma_order_test -m cpu-read"
-echo "  ./udma_order_test -m cpu-db-hbm"
-echo "  ./udma_order_test -m gpu-cq-dram"
-echo "  ./udma_order_test -m gpu-cq-hbm   # 需要 STARS/CCU/UCP JFC，必要时 -J 指定 ID"
-echo "  ./udma_order_test -m gpu-flag"
+echo "  sudo ./run_all.sh             # 一条龙：所有模式各跑 10 分钟，最后打印汇总表"
+echo "  sudo DUR=60 ./run_all.sh      # 快速过一遍"
+echo "  ./udma_order_test -h          # 单独跑某个模式；-v 打开调试输出"
