@@ -1,15 +1,13 @@
 /*
  * GPU 侧常驻校验算子。
  *
- * GDA 场景里真正的消费者是 GPU 自己：host 敲门铃（写 pinned host 内存），
- * 算子看到后立刻读 HBM 校验，读 HBM 本身不经过 PCIe。
- *
- * CHECK_BLOCKS 个 block 常驻，各自自旋等门铃，按 grid-stride 分摊整个
- * 校验范围，各自写回执。host 等齐所有 block 的回执才算一轮结束。
- * 不对 host 内存做系统级原子操作（PCIe 上不一定支持），计数在 host 侧汇总。
+ * CHECK_BLOCKS 个 block 常驻，按轮次依次处理。每个 block 的 thread 0 各自
+ * 等第 r 轮的信号（门铃、HBM flag 或 CQE，见 order_ctrl.h），然后整个 grid
+ * 按 grid-stride 分摊读完第 r%Q 个区域，各自写回执。host 等齐所有 block
+ * 的回执才算一轮结束。
  *
  * 每个字只读一次，读到什么就判什么，不重读、不等它变对。
- * 协议与期望值见 order_ctrl.h。
+ * 不对 host 内存做系统级原子操作（PCIe 上不一定支持），计数在 host 侧汇总。
  */
 #include <mcr/mc_runtime.h>
 
@@ -21,32 +19,63 @@
  * MetaX 的 L2 会缓存 HBM 且 inbound PCIe 写不作废它，算子会读到自己
  * 缓存里的旧值。用 -D 加大延迟后仍然报错，就说明是缓存而不是乱序。
  */
-__global__ void checker_kernel(volatile unsigned int *ctrl,
-                               const unsigned long long *hbm,
-                               unsigned long long region_words,
-                               unsigned long long win_word0,
-                               unsigned int nwords)
+__global__ void checker_kernel(struct checker_args a)
 {
-    __shared__ unsigned int s_cmd, s_slot, s_region;
+    __shared__ unsigned int s_stop;
     __shared__ unsigned int s_bad, s_off, s_lo, s_hi;
+    volatile unsigned int *ctrl = (volatile unsigned int *)a.ctrl;
     volatile unsigned int *blk = ctrl + CTRL_BLK_BASE + blockIdx.x * CTRL_BLK_STRIDE;
+    const volatile unsigned long long *hbm = (const volatile unsigned long long *)a.hbm;
+    const volatile unsigned long long *words = (const volatile unsigned long long *)a.words;
+    const volatile unsigned char *cq = (const volatile unsigned char *)a.cq;
     unsigned int tid = threadIdx.x;
     unsigned int gtid = blockIdx.x * blockDim.x + tid;
     unsigned int nthr = gridDim.x * blockDim.x;
-    unsigned int last = 0;
 
-    for (;;) {
+    for (unsigned int r = 0;; r++) {
         if (tid == 0) {
-            unsigned int cmd;
+            unsigned int dw0 = 0, udl = 0;
 
-            do {
-                cmd = ctrl[CTRL_CMD];
-            } while (cmd == last);
-            s_cmd = cmd;
-            s_slot = ctrl[CTRL_SLOT];
-            s_region = ctrl[CTRL_REGION];
-            if (blockIdx.x == 0) {
-                ctrl[CTRL_SEEN] = cmd;
+            s_stop = 0;
+            for (unsigned int spin = 0;; spin++) {
+                if (a.wait == WAIT_HOST) {
+                    unsigned int c = ctrl[CTRL_CMD];
+
+                    if (c == CTRL_STOP) {
+                        s_stop = 1;
+                        break;
+                    }
+                    if (c == r + 1)
+                        break;
+                    continue;
+                }
+                if (a.wait == WAIT_HBM) {
+                    if (words[r % a.qdepth] == (unsigned long long)r + 1) {
+                        __threadfence();
+                        break;
+                    }
+                } else {
+                    unsigned int n = a.cq_n0 + r;
+                    const volatile unsigned int *e = (const volatile unsigned int *)
+                        (cq + (unsigned long long)(n & (a.cq_cnt - 1)) * a.cq_stride);
+
+                    dw0 = e[0];
+                    if (((dw0 >> CQE_OWNER_SHIFT) & 1u) != ((n / a.cq_cnt) & 1u)) {
+                        __threadfence();
+                        udl = e[CQE_UDL_DW];
+                        break;
+                    }
+                }
+                if ((spin & 1023u) == 1023u && ctrl[CTRL_CMD] == CTRL_STOP) {
+                    s_stop = 1;
+                    break;
+                }
+            }
+            if (!s_stop && blockIdx.x == 0) {
+                ctrl[CTRL_SEEN_DW0] = dw0;
+                ctrl[CTRL_SEEN_UDL] = udl;
+                __threadfence_system();
+                ctrl[CTRL_SEEN] = r + 1;
                 __threadfence_system();
             }
             s_bad = 0;
@@ -55,17 +84,15 @@ __global__ void checker_kernel(volatile unsigned int *ctrl,
             s_hi = 0;
         }
         __syncthreads();
-        if (s_cmd == CTRL_STOP)
+        if (s_stop)
             return;
 
         {
-            volatile const unsigned long long *p =
-                (volatile const unsigned long long *)hbm + s_region * region_words;
-            unsigned long long base = (unsigned long long)(s_slot + 1) << 48;
+            const volatile unsigned long long *p = hbm + (r % a.qdepth) * a.region_words;
+            unsigned long long base = (unsigned long long)(r % a.slots + 1) << 48;
 
-            __threadfence_system();
-            for (unsigned int k = gtid; k < nwords; k += nthr) {
-                unsigned long long idx = win_word0 + k;
+            for (unsigned int k = gtid; k < a.nwords; k += nthr) {
+                unsigned long long idx = a.win_word0 + k;
                 unsigned long long got = p[idx];
 
                 if (got != (base | idx)) {
@@ -85,9 +112,8 @@ __global__ void checker_kernel(volatile unsigned int *ctrl,
             blk[BLK_LO] = s_lo;
             blk[BLK_HI] = s_hi;
             __threadfence_system();
-            blk[BLK_DONE] = s_cmd;   /* 回执必须最后写 */
+            blk[BLK_DONE] = r + 1;   /* 回执必须最后写 */
             __threadfence_system();
-            last = s_cmd;
         }
         __syncthreads();
     }
@@ -101,10 +127,7 @@ static int g_running;
  * host 后面只通过 ctrl 与它通信，中途不能 mcDeviceSynchronize。
  * 所有 block 必须同时驻留，CHECK_BLOCKS 不要超过 SM 数能容纳的量。
  */
-extern "C" int gpu_checker_start(void *dctrl, void *dhbm,
-                                 unsigned long long region_bytes,
-                                 unsigned long long win_off,
-                                 unsigned int nwords)
+extern "C" int gpu_checker_start(const struct checker_args *a)
 {
     mcError_t e;
 
@@ -115,9 +138,7 @@ extern "C" int gpu_checker_start(void *dctrl, void *dhbm,
         printf("[gpu-chk] mcStreamCreate %d\n", (int)e);
         return -1;
     }
-    checker_kernel<<<CHECK_BLOCKS, CHECK_THREADS, 0, g_stream>>>(
-        (volatile unsigned int *)dctrl, (const unsigned long long *)dhbm,
-        region_bytes / 8ull, win_off / 8ull, nwords);
+    checker_kernel<<<CHECK_BLOCKS, CHECK_THREADS, 0, g_stream>>>(*a);
     e = mcGetLastError();
     if (e != mcSuccess) {
         printf("[gpu-chk] launch %d\n", (int)e);

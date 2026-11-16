@@ -54,8 +54,11 @@ gcc -O2 -Wall -o udma_order_test udma_order_test.c gpu_checker.o \
 
 echo
 echo "[done]"
-echo "  insmod hbm_peek.ko                      # 只有 -m cpu 需要"
-echo "  ./udma_order_test -m neg                # 先验证检测器有效"
-echo "  ./udma_order_test -m gpu                # 正式测：GPU 算子校验整个区域"
-echo "  ./udma_order_test -m gpu -q 8           # 流水线：8 个 WR 同时在飞"
-echo "  ./udma_order_test -m cpu                # 对照：CPU 读校验"
+echo "  insmod hbm_peek.ko            # cpu-read、cpu-db-hbm、neg-hbm、gpu-cq-hbm 需要"
+echo "  ./udma_order_test -h          # 列出全部模式"
+echo "  ./udma_order_test -m neg-hbm  # 先验证检测器有效（盲区最小的负对照）"
+echo "  ./udma_order_test -m cpu-read"
+echo "  ./udma_order_test -m cpu-db-hbm"
+echo "  ./udma_order_test -m gpu-cq-dram"
+echo "  ./udma_order_test -m gpu-cq-hbm   # 需要 STARS/CCU/UCP JFC，必要时 -J 指定 ID"
+echo "  ./udma_order_test -m gpu-flag"
