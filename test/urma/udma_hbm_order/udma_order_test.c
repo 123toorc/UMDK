@@ -78,7 +78,7 @@
 
 #define MC_HOST_REGISTER_MAPPED 0x02
 #define MC_HOST_REGISTER_IOMEMORY 0x04
-#define MAX_QDEPTH 32
+#define MAX_QDEPTH CTRL_MAX_Q
 
 #define AUX_BYTES (1UL << 20)
 #define AUX_CQ_OFF (512UL << 10)
@@ -1133,7 +1133,7 @@ static int gpu_poll_kind(const struct opts *o)
 {
 	if (!polls_hbm(o->mode))
 		return POLL_VOLATILE;
-	return o->poll < 0 ? POLL_CAS : o->poll;
+	return o->poll < 0 ? POLL_FENCE : o->poll;
 }
 
 /* GPU 算子的控制块：pinned host 内存，host 写门铃/STOP、算子回执。 */
@@ -1142,12 +1142,12 @@ static int setup_gpu_checker(struct ctx *c, const struct opts *o)
 	const struct mode_info *mi = &modes[o->mode];
 	struct checker_args a;
 
-	c->ctrl = aligned_alloc(PG, PG);
+	c->ctrl = aligned_alloc(PG, CTRL_BYTES);
 	if (!c->ctrl)
 		return -1;
-	memset((void *)c->ctrl, 0, PG);
+	memset((void *)c->ctrl, 0, CTRL_BYTES);
 
-	if (mc_host_register((void *)c->ctrl, PG, MC_HOST_REGISTER_MAPPED) != 0) {
+	if (mc_host_register((void *)c->ctrl, CTRL_BYTES, MC_HOST_REGISTER_MAPPED) != 0) {
 		fprintf(stderr, "mcHostRegister(ctrl) failed\n");
 		return -1;
 	}
@@ -1233,6 +1233,8 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 {
 	const struct mode_info *mi = &modes[o->mode];
 	uint32_t cmd = (uint32_t)(i + 1);
+	uint32_t q = (uint32_t)(i % o->qdepth);
+	volatile uint32_t *seen = c->ctrl + CTRL_SEEN_AT(q);
 	uint64_t t0, lat, bad = 0;
 	int first = -1;
 
@@ -1251,12 +1253,12 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 
 	for (;;) {
 		if (c->cmo)
-			cmo_line(&c->ctrl[CTRL_SEEN]);
-		if (__atomic_load_n(&c->ctrl[CTRL_SEEN], __ATOMIC_ACQUIRE) == cmd)
+			cmo_line(seen);
+		if (__atomic_load_n(&seen[SEEN_R], __ATOMIC_ACQUIRE) == cmd)
 			break;
 		if (t2ns(ticks() - t0) > WAIT_TIMEOUT_NS) {
 			fprintf(stderr, "GPU checker never saw round %" PRIu64 " seen=%u%s\n", i,
-				c->ctrl[CTRL_SEEN],
+				seen[SEEN_R],
 				polls_hbm(o->mode) ? "（GPU 看不到 HBM 里的新值，换 -P 试）" : "");
 			return -1;
 		}
@@ -1264,7 +1266,7 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 	record_seen(st, t2ns(ticks() - t0));
 
 	if (mi->wait == WAIT_CQE) {
-		uint32_t dw0 = c->ctrl[CTRL_SEEN_DW0], dw1 = c->ctrl[CTRL_SEEN_DW1];
+		uint32_t dw0 = seen[SEEN_DW0], dw1 = seen[SEEN_DW1];
 		uint32_t n = c->cq_n;
 
 		if (!cqe_ok(c, n, dw0, dw1)) {
@@ -1277,7 +1279,7 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 	}
 
 	for (int b = 0; b < CHECK_BLOCKS; b++) {
-		volatile uint32_t *blk = c->ctrl + CTRL_BLK_BASE + b * CTRL_BLK_STRIDE;
+		volatile uint32_t *blk = c->ctrl + CTRL_BLK_AT(q, b);
 
 		for (;;) {
 			if (c->cmo)
@@ -1292,7 +1294,7 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 		}
 		if (blk[BLK_BAD]) {
 			bad += blk[BLK_BAD];
-			if (first < 0 || blk[BLK_OFF] < c->ctrl[CTRL_BLK_BASE + first * CTRL_BLK_STRIDE + BLK_OFF])
+			if (first < 0 || blk[BLK_OFF] < c->ctrl[CTRL_BLK_AT(q, first) + BLK_OFF])
 				first = b;
 		}
 	}
@@ -1303,7 +1305,7 @@ static int gpu_round(struct ctx *c, const struct opts *o, struct stats *st, uint
 	st->gpu_rounds++;
 
 	if (bad) {
-		volatile uint32_t *blk = c->ctrl + CTRL_BLK_BASE + first * CTRL_BLK_STRIDE;
+		volatile uint32_t *blk = c->ctrl + CTRL_BLK_AT(q, first);
 		uint64_t got = ((uint64_t)blk[BLK_HI] << 32) | blk[BLK_LO];
 
 		st->gpu_bad_rounds++;
@@ -1723,7 +1725,7 @@ static void usage(const char *p)
 	       "  -O  gpu-flag 里 flag WR 的 place_order（默认 0）\n"
 	       "  -J  gpu-cq-hbm 用的 JFC ID；默认取 dmesg 里 UCP JFC 号段的第一个\n"
 	       "  -P  GPU 怎么轮询 HBM 里的字（cpu-db-hbm、gpu-flag、gpu-cq-hbm、neg-hbm）：\n"
-	       "      0 volatile  1 每次先 __threadfence_system  2 atomicCAS（默认）\n"
+	       "      0 volatile  1 每次先 __threadfence_system（默认）  2 atomicCAS\n"
 	       "  -C  门铃写完、读回执前对 ctrl 的 cache line 做 dc civac\n");
 }
 

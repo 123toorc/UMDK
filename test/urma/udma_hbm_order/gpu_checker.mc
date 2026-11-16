@@ -15,9 +15,10 @@
 
 /*
  * 数据一律 volatile 读，防止编译器把值留在寄存器里或把自旋读优化掉。
- * 轮询的那个字按 a.poll 读：实测普通 volatile 轮询 HBM 里的字时，GPU 只看到
- * 第一次读到的值，之后外部（BAR / UDMA）写进来的新值一直看不到 —— 说明
- * 这一路 volatile 读会命中 GPU 自己的缓存。
+ * 轮询的那个字按 a.poll 读。实测（MetaX）：普通 volatile 和 atomicCAS 轮询 HBM
+ * 里的字时，GPU 一直看到它第一次读到的值，外部（BAR / UDMA）后来写进去的值
+ * 看不到；每次读之前 __threadfence_system() 才能看到。所以每轮开始扫数据前
+ * 也先做一次 __threadfence_system()。
  */
 #define CAS_NEVER64 0xC0FFEE00DEADBEEFull
 #define CAS_NEVER32 0xDEADBEEFu
@@ -47,7 +48,6 @@ __global__ void checker_kernel(struct checker_args a)
     __shared__ unsigned int s_stop;
     __shared__ unsigned int s_bad, s_off, s_lo, s_hi;
     volatile unsigned int *ctrl = (volatile unsigned int *)a.ctrl;
-    volatile unsigned int *blk = ctrl + CTRL_BLK_BASE + blockIdx.x * CTRL_BLK_STRIDE;
     const volatile unsigned long long *hbm = (const volatile unsigned long long *)a.hbm;
     const volatile unsigned long long *words = (const volatile unsigned long long *)a.words;
     const volatile unsigned char *cq = (const volatile unsigned char *)a.cq;
@@ -61,6 +61,9 @@ __global__ void checker_kernel(struct checker_args a)
     }
 
     for (unsigned int r = 0;; r++) {
+        unsigned int q = r % a.qdepth;
+        volatile unsigned int *blk = ctrl + CTRL_BLK_AT(q, blockIdx.x);
+
         if (tid == 0) {
             unsigned int dw0 = 0, dw1 = 0;
 
@@ -78,7 +81,7 @@ __global__ void checker_kernel(struct checker_args a)
                     continue;
                 }
                 if (a.wait == WAIT_HBM) {
-                    if (poll64(&words[r % a.qdepth], a.poll) == (unsigned long long)r + 1) {
+                    if (poll64(&words[q], a.poll) == (unsigned long long)r + 1) {
                         __threadfence();
                         break;
                     }
@@ -100,10 +103,12 @@ __global__ void checker_kernel(struct checker_args a)
                 }
             }
             if (!s_stop && blockIdx.x == 0) {
-                ctrl[CTRL_SEEN_DW0] = dw0;
-                ctrl[CTRL_SEEN_DW1] = dw1;
+                volatile unsigned int *seen = ctrl + CTRL_SEEN_AT(q);
+
+                seen[SEEN_DW0] = dw0;
+                seen[SEEN_DW1] = dw1;
                 __threadfence_system();
-                ctrl[CTRL_SEEN] = r + 1;
+                seen[SEEN_R] = r + 1;
                 __threadfence_system();
             }
             s_bad = 0;
@@ -114,10 +119,10 @@ __global__ void checker_kernel(struct checker_args a)
         __syncthreads();
         if (s_stop)
             return;
-        __threadfence();
+        __threadfence_system();
 
         {
-            const volatile unsigned long long *p = hbm + (r % a.qdepth) * a.region_words;
+            const volatile unsigned long long *p = hbm + (unsigned long long)q * a.region_words;
             unsigned long long base = (unsigned long long)(r % a.slots + 1) << 48;
 
             for (unsigned int k = gtid; k < a.nwords; k += nthr) {

@@ -8,13 +8,19 @@
  *   WAIT_HBM   轮询 HBM 里的 words[r%Q] == r+1（CPU 经 BAR 写门铃，或 UDMA 写 flag）
  *   WAIT_CQE   轮询 CQ 第 n0+r 项的 owner 位（CQ 在 DRAM 或 HBM）
  *
- * 控制块 ctrl（pinned host 内存，一页，全部 32 位）：
+ * 控制块 ctrl（pinned host 内存，CTRL_BYTES，全部 32 位）：
  *   [CTRL_CMD]       WAIT_HOST 下的门铃；任何模式下写 CTRL_STOP 让算子退出
- *   [CTRL_SEEN]      block 0 看到第 r 轮信号、开始读 HBM 之前回写 r+1
- *   [CTRL_SEEN_DW0]  WAIT_CQE 时 block 0 看到的 CQE 第 0 个字（含 status）
  *   [CTRL_ECHO]      算子启动时回写 CHECKER_ABI | poll，host 据此确认链接的算子是新编的
- *   [CTRL_SEEN_DW1]  WAIT_CQE 时 block 0 看到的 CQE 第 1 个字（低 16 位 = entry_idx）
- *   每个 block 一条回执，位于 CTRL_BLK_BASE + b * CTRL_BLK_STRIDE：
+ *
+ * 自己看信号的模式（flag / CQE）里，第 r+1..r+Q-1 轮的信号可能在 host 收完第 r 轮
+ * 回执之前就到了，快的 block 会超前最多 Q-1 轮。所以 SEEN 和回执都按 r%Q 分槽，
+ * 第 r 轮的槽要到第 r+Q 轮才会被复用，而那一轮的 WR 在 host 收完第 r 轮之后才发。
+ *
+ *   SEEN 槽 CTRL_SEEN_AT(r%Q)：block 0 看到第 r 轮信号、开始读 HBM 之前写
+ *     [SEEN_R]   r+1，最后写
+ *     [SEEN_DW0] WAIT_CQE 时看到的 CQE 第 0 个字（含 status）
+ *     [SEEN_DW1] WAIT_CQE 时看到的 CQE 第 1 个字（低 16 位 = entry_idx）
+ *   回执槽 CTRL_BLK_AT(r%Q, b)，每个 block 一条：
  *     [BLK_DONE] 处理完的 r+1，必须最后写
  *     [BLK_BAD]  本 block 不匹配的字数
  *     [BLK_OFF]  本 block 第一个不匹配处在区域内的字节偏移
@@ -31,14 +37,20 @@
 #define CTRL_CMD 0
 #define CTRL_STOP 0xFFFFFFFFu
 
-#define CTRL_SEEN 16
-#define CTRL_SEEN_DW0 17
-#define CTRL_SEEN_DW1 18
-#define CTRL_ECHO 19
-#define CHECKER_ABI 0xC4EC0200u
+#define CTRL_ECHO 16
 
-#define CTRL_BLK_BASE 32
+#define CTRL_MAX_Q 32
+#define CTRL_SEEN_BASE 64
+#define CTRL_SEEN_STRIDE 4
+#define SEEN_R 0
+#define SEEN_DW0 1
+#define SEEN_DW1 2
+#define CTRL_SEEN_AT(q) (CTRL_SEEN_BASE + (q) * CTRL_SEEN_STRIDE)
+#define CHECKER_ABI 0xC4EC0300u
+
+#define CTRL_BLK_BASE 256
 #define CTRL_BLK_STRIDE 8
+#define CTRL_BLK_AT(q, b) (CTRL_BLK_BASE + ((q) * CHECK_BLOCKS + (b)) * CTRL_BLK_STRIDE)
 #define BLK_DONE 0
 #define BLK_BAD 1
 #define BLK_OFF 2
@@ -47,6 +59,8 @@
 
 #define CHECK_BLOCKS 64
 #define CHECK_THREADS 256
+
+#define CTRL_BYTES (128u << 10)
 
 #define WAIT_HOST 0
 #define WAIT_HBM 1

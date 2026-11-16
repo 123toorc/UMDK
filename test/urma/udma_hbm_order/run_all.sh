@@ -86,10 +86,10 @@ echo "共 ${#SEL[@]} 个用例，最长约 $((total / 60)) 分钟；日志在 $O
 echo
 
 # GPU 轮询自己 HBM 里的字时，普通 volatile 读可能一直看不到外部写进来的新值。
-# 用 neg-hbm 短跑依次试 -P 2/1/0，第一个能看到新值的用于所有 hbm 用例。
+# 用 neg-hbm 短跑依次试 -P 1/2/0，第一个能看到新值的用于所有 hbm 用例。
 POLL_OK=1
 if [ $need_poll = 1 ] && [ -z "${POLL:-}" ]; then
-	for p in 2 1 0; do
+	for p in 1 2 0; do
 		plog="$OUT/probe-poll-$p.log"
 		printf '[%s] %-16s %-40s ' "$(date +%H:%M:%S)" "probe -P $p" "-m neg-hbm -t 5 -P $p"
 		timeout --kill-after=10 60 "$BIN" -m neg-hbm -t 5 -P "$p" ${COMMON[@]+"${COMMON[@]}"} \
