@@ -149,6 +149,8 @@ for c in "${SEL[@]}"; do
 	else
 		if [ $rc -eq 124 ] || [ $rc -eq 130 ]; then
 			RES[$name]="ERROR timeout"
+		elif grep -qE '做不了|请用 -J' <<<"$first_err"; then
+			RES[$name]="UNSUPPORTED"
 		else
 			RES[$name]="ERROR rc=$rc"
 		fi
@@ -167,7 +169,7 @@ field() { sed -n "s/.* $2=\([^ ]*\).*/\1/p" <<<"$1"; }
 	for c in "${SEL[@]}"; do
 		name="${c%%|*}"
 		r="${RES[$name]}"
-		if [[ "$r" == ERROR* ]] || [[ "$r" == SKIP* ]]; then
+		if [[ "$r" == ERROR* ]] || [[ "$r" == SKIP* ]] || [[ "$r" == UNSUPPORTED* ]]; then
 			printf '%-16s %-15s   见 %s\n' "$name" "$r" "$OUT/$name.log"
 			continue
 		fi
@@ -184,5 +186,7 @@ field() { sed -n "s/.* $2=\([^ ]*\).*/\1/p" <<<"$1"; }
 	echo "  其余用例   PASS = 全程没看到旧数据、CQE 也都对；FAIL 看对应日志里的 [gpu-stale]/[stale]/[cqe-bad]"
 	echo "  sig_*_ns   cpu-read 是看到 CQE 后第一次 BAR 读的延迟（应贴近 base_ns = 空闲读延迟）；"
 	echo "             cpu-db-* 是门铃 -> GPU 看到；gpu-cq-*/gpu-flag 是 post -> GPU 看到（含传输）"
-	echo "  ERROR      多半是该模式在这张卡上起不来（MACA 不收 DRAM CQ、没有 STARS/CCU/UCP 号段等），看日志末尾"
+	echo "  UNSUPPORTED 这台机器缺前提，不是测试失败：gpu-cq-dram 要 MACA 能注册驱动的 CQ 内存，"
+	echo "             gpu-cq-hbm 要一个 STARS/CCU/UCP 类型的 JFC ID（JFC_ID=... 传入）"
+	echo "  ERROR      其他起不来的情况，看日志末尾"
 } | tee "$OUT/summary.txt"
