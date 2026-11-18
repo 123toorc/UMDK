@@ -6,6 +6,8 @@
  *   1. DRAM 对照：分配并 mlock 一页系统内存，打印 pagemap PA，
  *      mcHostRegister 后让 GPU 写入 0xA5A5A5A5，CPU 读回。不碰门铃。
  *   2. 门铃 dry run：只打印地址并 mcHostRegister(IoMemory)，不写门铃。
+ * use_gpu=2：门铃洪泛。真的写门铃，用来在 hisi_ptt 里抓 GPU 发出的地址。
+ *      预期会挂死机器，需要 BMC 强制重启。
  *
  * 用法：
  *   ./gda_doorbell_test [dev_name] [eid_idx] [use_gpu]
@@ -53,9 +55,14 @@
 #define DRAM_STREAM_ITERS 1000000ul
 #define DRAM_STREAM_POLL_NS 1000000000L
 
+#define FLOOD_OUTER 200ul
+#define FLOOD_INNER 10000ul
+
 extern int gpu_poke_dram(void *gpu_ptr, unsigned int value);
 extern int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned long iters);
 extern int gpu_stream_dram_wait(void);
+extern int gpu_flood_doorbell(void *db_ptr, void *dram_ptr, unsigned long outer,
+			      unsigned long inner);
 
 struct maca_ops {
 	int (*set_device)(int);
@@ -657,6 +664,97 @@ static int dryrun_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	return 0;
 }
 
+/*
+ * use_gpu=2：真的敲门铃，并且要在机器挂掉之前把 TLP 留在盘上。
+ *
+ * 这一步预期会让机器死掉，需要 BMC 强制重启。跑之前确认 perf 的 AUX 缓冲足够
+ * 小（见 PR 说明），否则数据只会在结束时一次性落盘，而那一刻不会到来。
+ */
+static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
+{
+	struct udma_u_jetty_queue *sq = &to_udma_u_jetty(lb->jetty)->sq;
+	size_t os_pg = (size_t)sysconf(_SC_PAGESIZE);
+	uintptr_t db_va = (uintptr_t)sq->db.addr;
+	uintptr_t map_base = db_va & ~(uintptr_t)(os_pg - 1);
+	uintptr_t reg_off = db_va + UDMA_DOORBELL_OFFSET - map_base;
+	unsigned long outer = FLOOD_OUTER, inner = FLOOD_INNER;
+	void *db_gpu = NULL, *dram_gpu = NULL;
+	unsigned int *dram;
+	const char *env;
+	int r;
+
+	env = getenv("GDA_FLOOD_OUTER");
+	if (env)
+		outer = strtoul(env, NULL, 0);
+	env = getenv("GDA_FLOOD_INNER");
+	if (env)
+		inner = strtoul(env, NULL, 0);
+
+	printf("\n========== FLOOD: GPU posts writes to the real doorbell ==========\n");
+
+	if (ops->set_device)
+		(void)ops->set_device(0);
+
+	/* 夹在门铃之间的 DRAM 页，负责把 PTT 缓冲持续推出去 */
+	dram = aligned_alloc(os_pg, os_pg);
+	if (!dram) {
+		printf("[flood] abort: anchor alloc failed\n");
+		return;
+	}
+	memset(dram, 0, os_pg);
+	(void)mlock(dram, os_pg);
+	printf("[flood] filler page va=%p\n", (void *)dram);
+	print_pagemap_pa(dram, os_pg);
+	r = ops->host_register(dram, os_pg, MC_HOST_REGISTER_MAPPED);
+	printf("[flood] filler mcHostRegister(Mapped) rc=%d\n", r);
+	if (r != 0)
+		return;
+	r = ops->get_device_ptr(&dram_gpu, dram, 0);
+	printf("[flood] filler gpu_ptr=%p rc=%d\n", dram_gpu, r);
+	if (r != 0 || !dram_gpu)
+		return;
+
+	printf("[flood] doorbell host va=0x%lx map_base=0x%lx off=0x%lx\n",
+	       (unsigned long)db_va, (unsigned long)map_base, (unsigned long)reg_off);
+	printf("[flood] expected doorbell PA = B + 0x%lx\n",
+	       (unsigned long)((uint64_t)(sq->db.id + 1) * UDMA_HW_DB_PAGE +
+			       UDMA_DOORBELL_OFFSET));
+	print_iomem_ub();
+
+	r = ops->host_register((void *)map_base, os_pg, MC_HOST_REGISTER_IO_MEMORY);
+	printf("[flood] doorbell mcHostRegister(IoMemory) rc=%d\n", r);
+	if (r != 0)
+		return;
+	r = ops->get_device_ptr(&db_gpu, (void *)map_base, 0);
+	printf("[flood] doorbell gpu_base=%p rc=%d\n", db_gpu, r);
+	if (r != 0 || !db_gpu)
+		return;
+
+	printf("[flood] doorbell gpu va = 0x%lx\n",
+	       (unsigned long)((uintptr_t)db_gpu + reg_off));
+	printf("[flood] outer=%lu inner=%lu\n", outer, inner);
+	printf("[flood] ==== DOORBELL WRITES START ====\n");
+	fflush(stdout);
+	sync();
+
+	r = gpu_flood_doorbell((void *)((uintptr_t)db_gpu + reg_off), dram_gpu,
+			       outer, inner);
+	printf("[flood] launch rc=%d\n", r);
+	fflush(stdout);
+	if (r == 0)
+		(void)gpu_stream_dram_wait();
+
+	printf("[flood] ==== SURVIVED ====\n");
+	fflush(stdout);
+	sync();
+
+	/*
+	 * 不做清理直接退出。正常退出路径会去碰已经挂掉的驱动，进程卡住的话
+	 * perf 不会停，缓冲里最后那一截就永远到不了盘上。
+	 */
+	_exit(0);
+}
+
 static void teardown_urma(struct loopback_ctx *lb)
 {
 	if (lb->tseg)
@@ -724,6 +822,7 @@ int main(int argc, char **argv)
 	int ret;
 
 	printf("=== P0-1: GPU knocks URMA doorbell (%s) ===\n",
+	       use_gpu == 2 ? "FLOOD: really writes the doorbell, expect a hang" :
 	       use_gpu ? "GPU DRY RUN + DRAM poke, no doorbell write" : "CPU control");
 	printf("dev=%s eid_idx=%u use_gpu=%d\n\n", dev_name, eid_idx, use_gpu);
 
@@ -733,6 +832,13 @@ int main(int argc, char **argv)
 
 	if (setup_urma(&lb, dev_name, eid_idx) != 0)
 		goto out;
+
+	if (use_gpu == 2) {
+		if (load_maca(&ops) == 0)
+			flood_doorbell_gpu(&ops, &lb);
+		ret = 1;
+		goto out;
+	}
 
 	if (use_gpu) {
 		int dram_ok = 0;
