@@ -16,6 +16,7 @@ KIND = {
     (2, 0): 'MWr32', (3, 0): 'MWr64',
     (0, 10): 'Cpl', (2, 10): 'CplD',
 }
+CPL_STATUS = {0: 'SC', 1: 'UR', 2: 'CRS', 4: 'CA'}
 
 
 def rev(s):
@@ -34,10 +35,16 @@ def main():
         d0, d1, d2, d3 = dw[0], dw[1], dw[2], dw[3]
         dw = {}
         fmt, typ, length = d0 >> 29, (d0 >> 24) & 0x1f, d0 & 0x3ff
+        kind = KIND.get((fmt, typ), 'f%d/t%02x' % (fmt, typ))
+        if typ == 10:
+            # 完成包没有地址，要看的是状态：UR/CA 说明有人明确拒绝了这次访问
+            print('%-6s cpl=%04x req=%04x tag=%02x len=%-5d status=%s' %
+                  (kind, d1 >> 16, d2 >> 16, (d2 >> 8) & 0xff, length or 1024,
+                   CPL_STATUS.get((d1 >> 13) & 7, '%d' % ((d1 >> 13) & 7))))
+            continue
         addr = ((d2 << 32) | (d3 & ~3)) if fmt & 1 else (d2 & ~3)
         print('%-6s req=%04x tag=%02x len=%-5d addr=0x%012x' %
-              (KIND.get((fmt, typ), 'f%d/t%02x' % (fmt, typ)),
-               d1 >> 16, (d1 >> 8) & 0xff, length or 1024, addr))
+              (kind, d1 >> 16, (d1 >> 8) & 0xff, length or 1024, addr))
 
 
 if __name__ == '__main__':

@@ -5,6 +5,8 @@
 #   sudo ./ptt_doorbell_capture.sh                  # 彩排：不碰门铃，机器不会挂
 #   sudo DOORBELL=write ./ptt_doorbell_capture.sh   # GPU 真的写门铃
 #   sudo DOORBELL=read  ./ptt_doorbell_capture.sh   # GPU 真的读门铃
+#   sudo DOORBELL=read TARGET_PA=0x700000000000 ./ptt_doorbell_capture.sh
+#                                                   # 不打门铃，打指定物理地址
 #
 # 先跑彩排。彩排走的是完全相同的路径，只是 GPU 不碰门铃，跑完会自动解码，
 # 能看到 filler 页的 MWr64 就说明这条采集链路在挂机时也能留下数据。
@@ -21,6 +23,7 @@
 set -u
 
 DOORBELL=${DOORBELL:-none}
+TARGET_PA=${TARGET_PA:-}
 OUT=${OUT:-/var/tmp/gda-ptt}
 DEV=${DEV:-udmac1d1e2}
 EID=${EID:-0}
@@ -45,17 +48,17 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 # 旧的二进制不认识 GDA_DB_MODE，use_gpu=2 会悄悄退化成别的行为
-if ! grep -qa GDA_DB_MODE "$TEST"; then
-	echo "$TEST is stale (no GDA_DB_MODE support), rebuild it first" >&2
+if ! grep -qa GDA_TARGET_PA "$TEST"; then
+	echo "$TEST is stale (no GDA_DB_MODE/GDA_TARGET_PA support), rebuild it first" >&2
 	exit 1
 fi
 
-OUT=$OUT/$(date +%Y%m%d-%H%M%S)-$DOORBELL
+OUT=$OUT/$(date +%Y%m%d-%H%M%S)-$DOORBELL${TARGET_PA:+-$TARGET_PA}
 mkdir -p "$OUT"
 rm -f "$TRIGGER"
 
 REQ=$(cat "/sys/devices/$PTT/requester_filters/$BDF") || exit 1
-echo "doorbell=$DOORBELL ptt=$PTT filter=$REQ cpu=$CPU out=$OUT"
+echo "doorbell=$DOORBELL target=${TARGET_PA:-udma-doorbell} ptt=$PTT filter=$REQ cpu=$CPU out=$OUT"
 
 if [ "$DOORBELL" != none ]; then
 	echo
@@ -68,6 +71,7 @@ fi
 SYNCER=$!
 trap 'kill $SYNCER 2>/dev/null' EXIT
 
+[ -n "$TARGET_PA" ] && export GDA_TARGET_PA=$TARGET_PA
 GDA_DB_MODE=$DOORBELL GDA_FLOOD_TRIGGER=$TRIGGER \
 perf record -C "$CPU" -m 4M,256K --no-buildid -o "$OUT/ptt.data" \
 	-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
@@ -91,7 +95,7 @@ done
 
 if [ "$grew" -ge 3 ]; then
 	echo ">>> capture is flushing to disk, releasing GPU (doorbell=$DOORBELL)"
-	grep -E "filler page|pagemap|expected doorbell PA|doorbell gpu va" "$OUT/run.log"
+	grep -E "filler page|pagemap|expected doorbell PA|target PA|doorbell gpu va" "$OUT/run.log"
 	sync
 	touch "$TRIGGER"
 	sync

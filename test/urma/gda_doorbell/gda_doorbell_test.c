@@ -736,11 +736,41 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	if (r != 0 || !dram_gpu)
 		return;
 
-	printf("[flood] doorbell host va=0x%lx map_base=0x%lx off=0x%lx\n",
-	       (unsigned long)db_va, (unsigned long)map_base, (unsigned long)reg_off);
-	printf("[flood] expected doorbell PA = B + 0x%lx\n",
-	       (unsigned long)((uint64_t)(sq->db.id + 1) * UDMA_HW_DB_PAGE +
-			       UDMA_DOORBELL_OFFSET));
+	/*
+	 * GDA_TARGET_PA 把门铃换成任意物理页，用来打地址空洞之类的对照目标。
+	 * 只做 mmap 不做访问：CPU 碰空洞本身就可能 SError。
+	 */
+	env = getenv("GDA_TARGET_PA");
+	if (env) {
+		uint64_t pa = strtoull(env, NULL, 0) & ~(uint64_t)(os_pg - 1);
+		int fd = open("/dev/mem", O_RDWR | O_SYNC);
+		void *va;
+
+		if (fd < 0) {
+			printf("[flood] abort: open /dev/mem: %s\n", strerror(errno));
+			return;
+		}
+		va = mmap(NULL, os_pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)pa);
+		close(fd);
+		if (va == MAP_FAILED) {
+			printf("[flood] abort: mmap /dev/mem @0x%lx: %s\n",
+			       (unsigned long)pa, strerror(errno));
+			return;
+		}
+		map_base = (uintptr_t)va;
+		reg_off = strtoull(env, NULL, 0) & (os_pg - 1) & ~(uint64_t)3;
+		printf("[flood] TARGET OVERRIDE: not the doorbell\n");
+		printf("[flood] target PA = 0x%lx (page 0x%lx + 0x%lx), host va=%p\n",
+		       (unsigned long)(pa + reg_off), (unsigned long)pa,
+		       (unsigned long)reg_off, va);
+	} else {
+		printf("[flood] doorbell host va=0x%lx map_base=0x%lx off=0x%lx\n",
+		       (unsigned long)db_va, (unsigned long)map_base,
+		       (unsigned long)reg_off);
+		printf("[flood] expected doorbell PA = B + 0x%lx\n",
+		       (unsigned long)((uint64_t)(sq->db.id + 1) * UDMA_HW_DB_PAGE +
+				       UDMA_DOORBELL_OFFSET));
+	}
 	print_iomem_ub();
 
 	r = ops->host_register((void *)map_base, os_pg, MC_HOST_REGISTER_IO_MEMORY);
