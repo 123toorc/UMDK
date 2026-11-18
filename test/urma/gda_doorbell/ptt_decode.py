@@ -39,12 +39,12 @@ def main():
         if typ == 10:
             # 完成包没有地址，要看的是状态：UR/CA 说明有人明确拒绝了这次访问
             print('%-6s cpl=%04x req=%04x tag=%02x len=%-5d status=%s' %
-                  (kind, d1 >> 16, d2 >> 16, (d2 >> 8) & 0xff, length or 1024,
+                  (kind, d1 >> 16, d2 >> 16, (d2 >> 8) & 0xff, length or (1024 if fmt & 2 else 0),
                    CPL_STATUS.get((d1 >> 13) & 7, '%d' % ((d1 >> 13) & 7))))
             continue
         addr = ((d2 << 32) | (d3 & ~3)) if fmt & 1 else (d2 & ~3)
         print('%-6s req=%04x tag=%02x len=%-5d addr=0x%012x' %
-              (kind, d1 >> 16, (d1 >> 8) & 0xff, length or 1024, addr))
+              (kind, d1 >> 16, (d1 >> 8) & 0xff, length or (1024 if fmt & 2 else 0), addr))
 
 
 if __name__ == '__main__':
