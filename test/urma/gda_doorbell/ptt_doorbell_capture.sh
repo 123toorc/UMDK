@@ -44,6 +44,8 @@ DEV=${DEV:-udmac1d1e2}
 EID=${EID:-0}
 PTT=${PTT:-hisi_ptt6_2}
 BDF=${BDF:-0000:a1:00.0}
+RP=${RP:-0000:a0:08.0}
+PTT_FILTER=${PTT_FILTER:-req}
 CPU=${CPU:-192}
 TRIGGER=${TRIGGER:-/var/tmp/gda_flood_go}
 AUX=${AUX:-16M}
@@ -69,7 +71,16 @@ if ! grep -qa GDA_TARGET_PA "$TEST"; then
 	exit 1
 fi
 
-REQ=$(cat "/sys/devices/$PTT/requester_filters/$BDF") || exit 1
+# req 按 GPU 的 requester id 过滤，只看得到 GPU 发出的请求；完成包的 DW1 是
+# 完成方 id，会被滤掉。port 按 Root Port 过滤，能看到回给 GPU 的完成包。
+case $PTT_FILTER in
+req) REQ=$(cat "/sys/devices/$PTT/requester_filters/$BDF") || exit 1 ;;
+port) REQ=$(cat "/sys/devices/$PTT/root_port_filters/$RP") || exit 1 ;;
+*)
+	echo "PTT_FILTER=$PTT_FILTER, want req|port" >&2
+	exit 1
+	;;
+esac
 
 ( while :; do sync; sleep 0.2; done ) &
 SYNCER=$!
@@ -103,7 +114,7 @@ run_once() {
 	mkdir -p "$RUN"
 	rm -f "$TRIGGER"
 	echo
-	echo "=== mode=$mode target=${TARGET_PA:-udma-doorbell} ptt=$PTT filter=$REQ cpu=$CPU"
+	echo "=== mode=$mode target=${TARGET_PA:-udma-doorbell} ptt=$PTT filter=$PTT_FILTER:$REQ cpu=$CPU"
 	echo "=== out=$RUN"
 
 	if [ "$mode" != none ]; then
@@ -193,6 +204,7 @@ if grep -q "addr=0x$hex" "$RUN/tlp.txt"; then
 	exit 1
 fi
 echo "### step 1 ok: GPU has a mapping to $HOLE and the capture works"
+BASE_RUN=$RUN
 
 echo
 echo "### step 2/2: GPU really ${DOORBELL}s $HOLE"
@@ -204,3 +216,5 @@ echo "### TLPs to $HOLE:"
 grep -c "addr=0x$hex" "$RUN/tlp.txt"
 echo "### completions back to the GPU, by status (includes ones for ordinary DRAM reads):"
 grep '^Cpl' "$RUN/tlp.txt" | awk '{print $1,$2,$NF}' | sort | uniq -c
+echo "### timing and read-back, rehearsal first (same filler work, no target access):"
+grep -h "kernel took\|read-back" "$BASE_RUN/run.log" "$RUN/run.log"

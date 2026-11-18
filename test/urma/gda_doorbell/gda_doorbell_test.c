@@ -684,6 +684,7 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	unsigned long outer = FLOOD_OUTER, inner = FLOOD_INNER;
 	static const char *const db_mode_name[] = { "none", "write", "read" };
 	unsigned long chunk = 0;
+	struct timespec t0, t1;
 	int mode;
 	void *db_gpu = NULL, *dram_gpu = NULL;
 	const char *trigger;
@@ -812,13 +813,23 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	fflush(stdout);
 	sync();
 
+	/* read 模式把读回的值写进 dram[1]，哨兵没被改掉说明一次读都没回来 */
+	((volatile unsigned int *)dram)[1] = 0xDEADBEEFu;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	r = gpu_flood_doorbell((void *)((uintptr_t)db_gpu + reg_off), dram_gpu,
 			       outer, inner, mode);
 	printf("[flood] launch rc=%d\n", r);
 	fflush(stdout);
 	if (r == 0)
 		(void)gpu_stream_dram_wait();
+	clock_gettime(CLOCK_MONOTONIC, &t1);
 
+	printf("[flood] kernel took %.3f ms for %lu target accesses\n",
+	       (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6,
+	       mode ? outer : 0ul);
+	printf("[flood] read-back dram[1] = 0x%08x%s\n",
+	       ((volatile unsigned int *)dram)[1],
+	       ((volatile unsigned int *)dram)[1] == 0xDEADBEEFu ? " (sentinel, untouched)" : "");
 	printf("[flood] ==== SURVIVED ====\n");
 	fflush(stdout);
 	sync();
