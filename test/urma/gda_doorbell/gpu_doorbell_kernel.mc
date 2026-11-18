@@ -118,12 +118,18 @@ extern "C" int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned 
  *
  * 比例也要留余量。每条 posted 写在 CHI 侧仍占 RN-I 的 tracker，卡住的条目攒满
  * 之后整条路就停了，所以门铃的密度要低，让前几条有机会先落盘。
+ *
+ * mode：0 不碰门铃（整条链路的彩排），1 写门铃，2 读门铃。读出来的值写回
+ * filler 页，免得编译器把读优化掉。
  */
 __global__ void flood_db_kernel(unsigned int *db, unsigned int *dram,
-				unsigned long outer, unsigned long inner)
+				unsigned long outer, unsigned long inner, int mode)
 {
 	for (unsigned long i = 0; i < outer; i++) {
-		((volatile unsigned int *)db)[0] = 0x5AA50000u + (unsigned int)i;
+		if (mode == 1)
+			((volatile unsigned int *)db)[0] = 0x5AA50000u + (unsigned int)i;
+		else if (mode == 2)
+			((volatile unsigned int *)dram)[1] = ((volatile unsigned int *)db)[0];
 		__threadfence_system();
 		for (unsigned long j = 0; j < inner; j++) {
 			((volatile unsigned int *)dram)[0] = 0xD4A40000u + (unsigned int)j;
@@ -133,7 +139,7 @@ __global__ void flood_db_kernel(unsigned int *db, unsigned int *dram,
 }
 
 extern "C" int gpu_flood_doorbell(void *db_ptr, void *dram_ptr,
-				  unsigned long outer, unsigned long inner)
+				  unsigned long outer, unsigned long inner, int mode)
 {
 	mcError_t e = mcSetDevice(0);
 
@@ -142,10 +148,10 @@ extern "C" int gpu_flood_doorbell(void *db_ptr, void *dram_ptr,
 		return -1;
 	}
 
-	LOG("[k] flood launch db=%p dram=%p outer=%lu inner=%lu\n",
-	    db_ptr, dram_ptr, outer, inner);
+	LOG("[k] flood launch db=%p dram=%p outer=%lu inner=%lu mode=%d\n",
+	    db_ptr, dram_ptr, outer, inner, mode);
 	flood_db_kernel<<<1, 1>>>((unsigned int *)db_ptr, (unsigned int *)dram_ptr,
-				  outer, inner);
+				  outer, inner, mode);
 	e = mcGetLastError();
 	if (e != mcSuccess) {
 		LOG("[k] flood launch err %d\n", (int)e);

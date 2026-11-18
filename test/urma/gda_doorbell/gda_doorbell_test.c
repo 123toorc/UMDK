@@ -6,8 +6,9 @@
  *   1. DRAM 对照：分配并 mlock 一页系统内存，打印 pagemap PA，
  *      mcHostRegister 后让 GPU 写入 0xA5A5A5A5，CPU 读回。不碰门铃。
  *   2. 门铃 dry run：只打印地址并 mcHostRegister(IoMemory)，不写门铃。
- * use_gpu=2：门铃洪泛。真的写门铃，用来在 hisi_ptt 里抓 GPU 发出的地址。
- *      预期会挂死机器，需要 BMC 强制重启。
+ * use_gpu=2：门铃洪泛，用来在 hisi_ptt 里抓 GPU 发出的地址。由 GDA_DB_MODE 决定
+ *      怎么碰门铃：none（默认，只写 filler，彩排整条链路），write，read。
+ *      write 和 read 预期会挂死机器，需要 BMC 强制重启。
  *
  * 用法：
  *   ./gda_doorbell_test [dev_name] [eid_idx] [use_gpu]
@@ -65,7 +66,7 @@ extern int gpu_poke_dram(void *gpu_ptr, unsigned int value);
 extern int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned long iters);
 extern int gpu_stream_dram_wait(void);
 extern int gpu_flood_doorbell(void *db_ptr, void *dram_ptr, unsigned long outer,
-			      unsigned long inner);
+			      unsigned long inner, int mode);
 
 struct maca_ops {
 	int (*set_device)(int);
@@ -681,7 +682,9 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	uintptr_t map_base = db_va & ~(uintptr_t)(os_pg - 1);
 	uintptr_t reg_off = db_va + UDMA_DOORBELL_OFFSET - map_base;
 	unsigned long outer = FLOOD_OUTER, inner = FLOOD_INNER;
+	static const char *const db_mode_name[] = { "none", "write", "read" };
 	unsigned long chunk = 0;
+	int mode;
 	void *db_gpu = NULL, *dram_gpu = NULL;
 	const char *trigger;
 	unsigned int *dram;
@@ -694,8 +697,22 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	env = getenv("GDA_FLOOD_INNER");
 	if (env)
 		inner = strtoul(env, NULL, 0);
+	env = getenv("GDA_DB_MODE");
+	if (!env || !strcmp(env, "none")) {
+		mode = 0;
+	} else if (!strcmp(env, "write")) {
+		mode = 1;
+	} else if (!strcmp(env, "read")) {
+		mode = 2;
+	} else {
+		printf("[flood] abort: GDA_DB_MODE=%s, want none|write|read\n", env);
+		return;
+	}
 
-	printf("\n========== FLOOD: GPU posts writes to the real doorbell ==========\n");
+	printf("\n========== FLOOD: GDA_DB_MODE=%s (%s) ==========\n",
+	       db_mode_name[mode],
+	       mode ? "REALLY touches the doorbell, expect a hang" :
+		      "rehearsal, doorbell is never touched");
 
 	if (ops->set_device)
 		(void)ops->set_device(0);
@@ -760,12 +777,13 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	printf("[flood] warm-up ended after %lu chunks, trigger %s\n", chunk,
 	       access(trigger, F_OK) == 0 ? "seen" : "NOT seen (timeout)");
 
-	printf("[flood] ==== DOORBELL WRITES START ====\n");
+	printf("[flood] ==== GPU ABOUT TO %s THE DOORBELL ====\n",
+	       mode == 1 ? "WRITE" : mode == 2 ? "READ" : "SKIP");
 	fflush(stdout);
 	sync();
 
 	r = gpu_flood_doorbell((void *)((uintptr_t)db_gpu + reg_off), dram_gpu,
-			       outer, inner);
+			       outer, inner, mode);
 	printf("[flood] launch rc=%d\n", r);
 	fflush(stdout);
 	if (r == 0)
@@ -849,7 +867,7 @@ int main(int argc, char **argv)
 	int ret;
 
 	printf("=== P0-1: GPU knocks URMA doorbell (%s) ===\n",
-	       use_gpu == 2 ? "FLOOD: really writes the doorbell, expect a hang" :
+	       use_gpu == 2 ? "FLOOD, see GDA_DB_MODE" :
 	       use_gpu ? "GPU DRY RUN + DRAM poke, no doorbell write" : "CPU control");
 	printf("dev=%s eid_idx=%u use_gpu=%d\n\n", dev_name, eid_idx, use_gpu);
 
