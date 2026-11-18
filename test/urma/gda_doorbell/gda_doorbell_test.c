@@ -741,7 +741,7 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	 * 只做 mmap 不做访问：CPU 碰空洞本身就可能 SError。
 	 */
 	env = getenv("GDA_TARGET_PA");
-	if (env) {
+	if (env && *env) {
 		uint64_t pa = strtoull(env, NULL, 0) & ~(uint64_t)(os_pg - 1);
 		int fd = open("/dev/mem", O_RDWR | O_SYNC);
 		void *va;

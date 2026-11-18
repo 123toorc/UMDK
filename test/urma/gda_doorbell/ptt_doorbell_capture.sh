@@ -7,21 +7,33 @@
 #   sudo DOORBELL=read  ./ptt_doorbell_capture.sh   # GPU 真的读门铃
 #   sudo DOORBELL=read TARGET_PA=0x700000000000 ./ptt_doorbell_capture.sh
 #                                                   # 不打门铃，打指定物理地址
+#   sudo HOLE=0x700000000000 ./ptt_doorbell_capture.sh
+#                                                   # 空洞对照，见下
 #
 # 先跑彩排。彩排走的是完全相同的路径，只是 GPU 不碰门铃，跑完会自动解码，
 # 能看到 filler 页的 MWr64 就说明这条采集链路在挂机时也能留下数据。
+#
+# HOLE 是一套完整的空洞对照：先查 /proc/iomem 确认这个地址真的没人认领，
+# 再跑一遍只映射、只注册、不访问的安全轮，确认 /dev/mem 和 MACA 都接受它，
+# 最后才让 GPU 真的去打（默认读，读必须被应答，完成包的状态就是答案）。
+# 任何一步不过都会停下，机器不会挂。
 #
 # write/read 预期会挂死机器、需要 BMC 强制重启，所以脚本是围绕“数据要能活过
 # 重启”设计的：
 #   - AUX 缓冲开得很小。perf 的唤醒水位是 AUX 缓冲的一半，给大了就只在退出时
 #     写一次盘，而这次运行不会有退出。
 #   - 后台 sync 循环，把页缓存里的东西持续推到盘上。
-#   - 程序在碰门铃之前会等一个触发文件，脚本确认 perf.data 真的在增长之后才
+#   - 程序在碰目标之前会等一个触发文件，脚本确认 perf.data 真的在增长之后才
 #     创建它。没有这一步就是在赌，赌输的代价是一次重启。
 #
 # 重启之后用 ptt_decode.py 解码，命令见脚本末尾的输出。
 set -u
 
+HOLE=${HOLE:-}
+if [ -n "$HOLE" ]; then
+	TARGET_PA=$HOLE
+	DOORBELL=${DOORBELL:-read}
+fi
 DOORBELL=${DOORBELL:-none}
 TARGET_PA=${TARGET_PA:-}
 OUT=${OUT:-/var/tmp/gda-ptt}
@@ -53,63 +65,137 @@ if ! grep -qa GDA_TARGET_PA "$TEST"; then
 	exit 1
 fi
 
-OUT=$OUT/$(date +%Y%m%d-%H%M%S)-$DOORBELL${TARGET_PA:+-$TARGET_PA}
-mkdir -p "$OUT"
-rm -f "$TRIGGER"
-
 REQ=$(cat "/sys/devices/$PTT/requester_filters/$BDF") || exit 1
-echo "doorbell=$DOORBELL target=${TARGET_PA:-udma-doorbell} ptt=$PTT filter=$REQ cpu=$CPU out=$OUT"
-
-if [ "$DOORBELL" != none ]; then
-	echo
-	echo "!!! GPU will really $DOORBELL the doorbell. Expect a hang and a BMC reset."
-	echo "!!! Ctrl-C within 5 seconds to back out."
-	sleep 5
-fi
 
 ( while :; do sync; sleep 0.2; done ) &
 SYNCER=$!
 trap 'kill $SYNCER 2>/dev/null' EXIT
 
-[ -n "$TARGET_PA" ] && export GDA_TARGET_PA=$TARGET_PA
-GDA_DB_MODE=$DOORBELL GDA_FLOOD_TRIGGER=$TRIGGER \
-perf record -C "$CPU" -m 4M,256K --no-buildid -o "$OUT/ptt.data" \
-	-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
-	-- stdbuf -oL -eL "$TEST" "$DEV" "$EID" 2 >>"$OUT/run.log" 2>&1 &
-PERF=$!
+decode() {
+	perf report -i "$1/ptt.data" --stdio --dump-raw-trace 2>/dev/null |
+		"$HERE/ptt_decode.py" >"$1/tlp.txt"
+	awk '{print $1,$NF}' "$1/tlp.txt" | sort | uniq -c | sort -rn | head
+}
 
-# 只有看到 perf.data 连续增长，才说明数据是增量落盘的，这时放行门铃才有意义
-prev=0
-grew=0
-for _ in $(seq 100); do
-	sleep 0.3
-	kill -0 $PERF 2>/dev/null || break
-	cur=$(stat -c %s "$OUT/ptt.data" 2>/dev/null || echo 0)
-	echo "  perf.data=$cur"
-	if [ "$cur" -gt "$prev" ]; then
-		grew=$((grew + 1))
-		prev=$cur
-		[ "$grew" -ge 3 ] && break
+# 打印 /proc/iomem 里覆盖这个地址的条目，没有输出就是空洞
+iomem_owner() {
+	local pa=$(($1)) l r s e
+	while IFS= read -r l; do
+		r=${l%% :*}
+		r=${r// /}
+		s=${r%-*}
+		e=${r#*-}
+		if ((16#$s <= pa && pa <= 16#$e)); then
+			echo "$l"
+		fi
+	done </proc/iomem
+}
+
+# run_once <mode>：完整跑一轮，结果目录写到 $RUN
+run_once() {
+	local mode=$1 prev=0 grew=0 cur pid
+
+	RUN=$OUT/$(date +%Y%m%d-%H%M%S)-$mode${TARGET_PA:+-$TARGET_PA}
+	mkdir -p "$RUN"
+	rm -f "$TRIGGER"
+	echo
+	echo "=== mode=$mode target=${TARGET_PA:-udma-doorbell} ptt=$PTT filter=$REQ cpu=$CPU"
+	echo "=== out=$RUN"
+
+	if [ "$mode" != none ]; then
+		echo "!!! GPU will really $mode ${TARGET_PA:-the doorbell}. Expect a hang and a BMC reset."
+		echo "!!! Ctrl-C within 5 seconds to back out."
+		sleep 5
 	fi
-done
 
-if [ "$grew" -ge 3 ]; then
-	echo ">>> capture is flushing to disk, releasing GPU (doorbell=$DOORBELL)"
-	grep -E "filler page|pagemap|expected doorbell PA|target PA|doorbell gpu va" "$OUT/run.log"
+	GDA_DB_MODE=$mode GDA_FLOOD_TRIGGER=$TRIGGER GDA_TARGET_PA=$TARGET_PA \
+	perf record -C "$CPU" -m 4M,256K --no-buildid -o "$RUN/ptt.data" \
+		-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
+		-- stdbuf -oL -eL "$TEST" "$DEV" "$EID" 2 >>"$RUN/run.log" 2>&1 &
+	pid=$!
+
+	# 只有看到 perf.data 连续增长，才说明数据是增量落盘的，这时放行才有意义
+	for _ in $(seq 100); do
+		sleep 0.3
+		kill -0 $pid 2>/dev/null || break
+		cur=$(stat -c %s "$RUN/ptt.data" 2>/dev/null || echo 0)
+		echo "  perf.data=$cur"
+		if [ "$cur" -gt "$prev" ]; then
+			grew=$((grew + 1))
+			prev=$cur
+			[ "$grew" -ge 3 ] && break
+		fi
+	done
+
+	if [ "$grew" -ge 3 ]; then
+		echo ">>> capture is flushing to disk, releasing GPU (mode=$mode)"
+		grep -E "filler page|pagemap|expected doorbell PA|target PA|doorbell gpu va" "$RUN/run.log"
+		sync
+		touch "$TRIGGER"
+		sync
+	else
+		echo "!!! perf.data never grew, NOT releasing the GPU"
+		kill $pid 2>/dev/null
+	fi
+
+	wait $pid
 	sync
-	touch "$TRIGGER"
-	sync
-else
-	echo "!!! perf.data never grew, NOT releasing the GPU"
-	echo "!!! fix the capture first, there is no point in crashing the box"
-	kill $PERF 2>/dev/null
+	tail -5 "$RUN/run.log"
+	echo
+	echo "decode: perf report -i $RUN/ptt.data --stdio --dump-raw-trace | $HERE/ptt_decode.py"
+	decode "$RUN"
+	[ "$grew" -ge 3 ]
+}
+
+if [ -z "$HOLE" ]; then
+	run_once "$DOORBELL"
+	exit
 fi
 
-wait $PERF
-sync
-tail -5 "$OUT/run.log"
+# ---- 空洞对照 ----
+if [ -z "$(awk '$1 !~ /^0+-0+$/' /proc/iomem | head -1)" ]; then
+	echo "/proc/iomem shows only zeros, cannot check the hole" >&2
+	exit 1
+fi
+owner=$(iomem_owner "$HOLE")
+if [ -n "$owner" ]; then
+	echo "$HOLE is not a hole, /proc/iomem says:" >&2
+	echo "$owner" >&2
+	exit 1
+fi
+echo "$HOLE: no /proc/iomem entry, it is a hole"
 
-DECODE="perf report -i $OUT/ptt.data --stdio --dump-raw-trace | $HERE/ptt_decode.py"
 echo
-echo "decode: $DECODE | awk '{print \$1,\$NF}' | sort | uniq -c | sort -rn | head"
-eval "$DECODE" | awk '{print $1,$NF}' | sort | uniq -c | sort -rn | head
+echo "### step 1/2: map and register only, GPU never touches $HOLE"
+run_once none || exit 1
+if grep -q "abort: mmap /dev/mem" "$RUN/run.log"; then
+	echo "### /dev/mem refused the mapping, stop here" >&2
+	exit 1
+fi
+if ! grep -q "doorbell mcHostRegister(IoMemory) rc=0" "$RUN/run.log" ||
+	! grep -q "doorbell gpu va" "$RUN/run.log"; then
+	echo "### MACA did not accept $HOLE, stop here:" >&2
+	grep "mcHostRegister\|gpu_base" "$RUN/run.log" >&2
+	exit 1
+fi
+hex=$(printf '%012x' $((HOLE & ~3)))
+if ! grep -q "^MWr64" "$RUN/tlp.txt"; then
+	echo "### rehearsal captured no filler writes, stop here" >&2
+	exit 1
+fi
+if grep -q "addr=0x$hex" "$RUN/tlp.txt"; then
+	echo "### rehearsal sent TLPs to $HOLE although it must not, stop here" >&2
+	exit 1
+fi
+echo "### step 1 ok: GPU has a mapping to $HOLE and the capture works"
+
+echo
+echo "### step 2/2: GPU really ${DOORBELL}s $HOLE"
+[ "$DOORBELL" = none ] && exit 0
+run_once "$DOORBELL"
+
+echo
+echo "### TLPs to $HOLE:"
+grep -c "addr=0x$hex" "$RUN/tlp.txt"
+echo "### completions back to the GPU, by status (includes ones for ordinary DRAM reads):"
+grep '^Cpl' "$RUN/tlp.txt" | awk '{print $1,$2,$NF}' | sort | uniq -c
