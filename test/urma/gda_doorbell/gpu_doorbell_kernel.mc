@@ -110,6 +110,50 @@ extern "C" int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned 
 	return 0;
 }
 
+/*
+ * 门铃洪泛。每敲一次门铃，夹 inner 次自有 DRAM 页的写。
+ *
+ * 门铃那条 TLP 不能是流里的最后一条：perf 要攒够水位才落盘，后面没有流量的话
+ * 它就一直躺在环里，机器一挂就全没了。夹在中间的 DRAM 写负责持续把缓冲推出去。
+ *
+ * 比例也要留余量。每条 posted 写在 CHI 侧仍占 RN-I 的 tracker，卡住的条目攒满
+ * 之后整条路就停了，所以门铃的密度要低，让前几条有机会先落盘。
+ */
+__global__ void flood_db_kernel(unsigned int *db, unsigned int *dram,
+				unsigned long outer, unsigned long inner)
+{
+	for (unsigned long i = 0; i < outer; i++) {
+		((volatile unsigned int *)db)[0] = 0x5AA50000u + (unsigned int)i;
+		__threadfence_system();
+		for (unsigned long j = 0; j < inner; j++) {
+			((volatile unsigned int *)dram)[0] = 0xD4A40000u + (unsigned int)j;
+			__threadfence_system();
+		}
+	}
+}
+
+extern "C" int gpu_flood_doorbell(void *db_ptr, void *dram_ptr,
+				  unsigned long outer, unsigned long inner)
+{
+	mcError_t e = mcSetDevice(0);
+
+	if (e != mcSuccess) {
+		LOG("[k] mcSetDevice %d\n", (int)e);
+		return -1;
+	}
+
+	LOG("[k] flood launch db=%p dram=%p outer=%lu inner=%lu\n",
+	    db_ptr, dram_ptr, outer, inner);
+	flood_db_kernel<<<1, 1>>>((unsigned int *)db_ptr, (unsigned int *)dram_ptr,
+				  outer, inner);
+	e = mcGetLastError();
+	if (e != mcSuccess) {
+		LOG("[k] flood launch err %d\n", (int)e);
+		return -2;
+	}
+	return 0;
+}
+
 extern "C" int gpu_stream_dram_wait(void)
 {
 	mcError_t e = mcDeviceSynchronize();
