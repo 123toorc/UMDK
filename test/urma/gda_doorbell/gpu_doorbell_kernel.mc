@@ -27,6 +27,19 @@ __global__ void poke_dram_kernel(unsigned int *ptr, unsigned int value)
 	printf("[dev] dram write 0x%08x gpu-read 0x%08x\n", value, v);
 }
 
+/*
+ * 连续写同一个字，不同步。
+ * 两个用途：让 CPU 在 kernel 运行期间轮询，判断写是直达还是 synchronize 时回拷；
+ * 以及把 PTT 的 TLP 流量打满，单次 8 字节的写在 trace 里抓不到。
+ */
+__global__ void stream_dram_kernel(unsigned int *ptr, unsigned int base, unsigned long iters)
+{
+	for (unsigned long i = 0; i < iters; i++) {
+		((volatile unsigned int *)ptr)[0] = base + (unsigned int)i;
+		__threadfence_system();
+	}
+}
+
 extern "C" int gpu_write_u32_and_sync(void *gpu_ptr, unsigned int value)
 {
 	mcError_t e = mcSetDevice(0);
@@ -75,5 +88,36 @@ extern "C" int gpu_poke_dram(void *gpu_ptr, unsigned int value)
 		return -3;
 	}
 	LOG("[k] poke_dram done\n");
+	return 0;
+}
+
+extern "C" int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned long iters)
+{
+	mcError_t e = mcSetDevice(0);
+
+	if (e != mcSuccess) {
+		LOG("[k] mcSetDevice %d\n", (int)e);
+		return -1;
+	}
+
+	LOG("[k] stream_dram launch ptr=%p base=0x%08x iters=%lu\n", gpu_ptr, base, iters);
+	stream_dram_kernel<<<1, 1>>>((unsigned int *)gpu_ptr, base, iters);
+	e = mcGetLastError();
+	if (e != mcSuccess) {
+		LOG("[k] stream launch err %d\n", (int)e);
+		return -2;
+	}
+	return 0;
+}
+
+extern "C" int gpu_stream_dram_wait(void)
+{
+	mcError_t e = mcDeviceSynchronize();
+
+	if (e != mcSuccess) {
+		LOG("[k] stream sync err %d\n", (int)e);
+		return -3;
+	}
+	LOG("[k] stream_dram done\n");
 	return 0;
 }

@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "udma_u_common.h"
@@ -48,7 +49,13 @@
 #define DRAM_PATTERN 0xA5A5A5A5u
 #define DRAM_SENTINEL 0xDEADBEEFu
 
+#define DRAM_STREAM_BASE 0x5AA50000u
+#define DRAM_STREAM_ITERS 1000000ul
+#define DRAM_STREAM_POLL_NS 1000000000L
+
 extern int gpu_poke_dram(void *gpu_ptr, unsigned int value);
+extern int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned long iters);
+extern int gpu_stream_dram_wait(void);
 
 struct maca_ops {
 	int (*set_device)(int);
@@ -415,6 +422,72 @@ static void print_pagemap_pa(void *va, size_t pg)
 }
 
 /*
+ * GPU 持续写同一个字，CPU 在 kernel 还在跑的时候轮询。
+ *
+ * 单次 8 字节的写在 PTT trace 里抓不到，这里把写打成一条流，顺带回答一个
+ * 更根本的问题：synchronize 之前 CPU 就能看到值在变，说明 GPU 直接写主机
+ * 内存；只有 synchronize 之后才变，说明 MACA 在显存里暂存、回拷不是 GPU 发
+ * 出的上行写，那么此前"GPU 能写主机内存"的结论就不成立。
+ */
+static void dram_stream_phase(unsigned int *page, void *gpu_base)
+{
+	volatile unsigned int *w = (volatile unsigned int *)&page[0];
+	unsigned int before, first = 0, last = 0, after, prev;
+	unsigned long polls = 0, changes = 0;
+	unsigned long iters = DRAM_STREAM_ITERS;
+	struct timespec t0, now;
+	const char *env;
+	int r;
+
+	env = getenv("GDA_STREAM_ITERS");
+	if (env)
+		iters = strtoul(env, NULL, 0);
+
+	*w = 0;
+	before = *w;
+	printf("\n[stream] CPU polls page[0] while the GPU kernel writes it\n");
+	printf("[stream] before launch word0=0x%08x iters=%lu\n", before, iters);
+	fflush(stdout);
+
+	r = gpu_stream_dram_start(gpu_base, DRAM_STREAM_BASE, iters);
+	printf("[stream] launch rc=%d\n", r);
+	fflush(stdout);
+	if (r != 0)
+		return;
+
+	prev = before;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		unsigned int v = *w;
+
+		polls++;
+		if (v != prev) {
+			if (changes == 0)
+				first = v;
+			last = v;
+			changes++;
+			prev = v;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if ((now.tv_sec - t0.tv_sec) * 1000000000L +
+		    (now.tv_nsec - t0.tv_nsec) > DRAM_STREAM_POLL_NS)
+			break;
+	}
+	printf("[stream] during kernel: polls=%lu changes=%lu first=0x%08x last=0x%08x\n",
+	       polls, changes, first, last);
+	fflush(stdout);
+
+	r = gpu_stream_dram_wait();
+	after = *w;
+	printf("[stream] after sync rc=%d word0=0x%08x\n", r, after);
+	if (changes > 0)
+		printf("[stream] VERDICT: value moved while the kernel ran -> GPU writes host DRAM directly\n");
+	else
+		printf("[stream] VERDICT: no change until sync -> the running kernel is not writing this host page\n");
+	fflush(stdout);
+}
+
+/*
  * 自有 DRAM 页：GPU 写 pattern，CPU 读回。
  * 先用和门铃相同的 IoMemory(0x4)。失败再退回 Mapped(0x2)，两条路径的 rc 都打印。
  * 不访问门铃。
@@ -498,6 +571,8 @@ static int dryrun_dram_gpu(struct maca_ops *ops)
 	printf("[dram] flags=0x%x. IoMemory means same flag as the doorbell; Mapped is the ordinary pin path.\n",
 	       flags_used);
 	fflush(stdout);
+
+	dram_stream_phase(page, gpu_base);
 
 	if (ops->host_unregister) {
 		int ur = ops->host_unregister(page);
