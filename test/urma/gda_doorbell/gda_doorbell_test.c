@@ -671,8 +671,8 @@ static int dryrun_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 /*
  * use_gpu=2：真的敲门铃，并且要在机器挂掉之前把 TLP 留在盘上。
  *
- * 这一步预期会让机器死掉，需要 BMC 强制重启。跑之前确认 perf 的 AUX 缓冲足够
- * 小（见 PR 说明），否则数据只会在结束时一次性落盘，而那一刻不会到来。
+ * 这一步预期会让机器死掉，需要 BMC 强制重启。用 ptt_doorbell_capture.sh 跑：
+ * hisi_ptt 的 AUX 最小 16M，落盘有约 8M 的滞后，脚本里写了怎么应对。
  */
 static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 {

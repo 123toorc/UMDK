@@ -20,8 +20,11 @@
 #
 # write/read 预期会挂死机器、需要 BMC 强制重启，所以脚本是围绕“数据要能活过
 # 重启”设计的：
-#   - AUX 缓冲开得很小。perf 的唤醒水位是 AUX 缓冲的一半，给大了就只在退出时
-#     写一次盘，而这次运行不会有退出。
+#   - AUX 缓冲用驱动允许的最小值 16M。hisi_ptt 内部是 4 块 4M 的 DMA 缓冲，
+#     AUX 区比 16M 小 setup_aux 直接拒绝（perf 报 mmap ENOMEM）。数据要先攒满
+#     一块 4M 硬件缓冲才交给 AUX，perf 再按 AUX 一半（8M）的水位落盘，所以
+#     门铃那几条 TLP 后面至少还要跟约 8M、也就是二十多万条 TLP 才会上盘，
+#     这就是 filler 写的用处。
 #   - 后台 sync 循环，把页缓存里的东西持续推到盘上。
 #   - 程序在碰目标之前会等一个触发文件，脚本确认 perf.data 真的在增长之后才
 #     创建它。没有这一步就是在赌，赌输的代价是一次重启。
@@ -43,6 +46,7 @@ PTT=${PTT:-hisi_ptt6_2}
 BDF=${BDF:-0000:a1:00.0}
 CPU=${CPU:-192}
 TRIGGER=${TRIGGER:-/var/tmp/gda_flood_go}
+AUX=${AUX:-16M}
 TEST=${TEST:-./gda_doorbell_test}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -73,7 +77,7 @@ trap 'kill $SYNCER 2>/dev/null' EXIT
 
 decode() {
 	perf report -i "$1/ptt.data" --stdio --dump-raw-trace 2>/dev/null |
-		"$HERE/ptt_decode.py" >"$1/tlp.txt"
+		python3 "$HERE/ptt_decode.py" >"$1/tlp.txt"
 	awk '{print $1,$NF}' "$1/tlp.txt" | sort | uniq -c | sort -rn | head
 }
 
@@ -93,7 +97,7 @@ iomem_owner() {
 
 # run_once <mode>：完整跑一轮，结果目录写到 $RUN
 run_once() {
-	local mode=$1 prev=0 grew=0 cur pid
+	local mode=$1 base=0 cur=0 ok=0 pid
 
 	RUN=$OUT/$(date +%Y%m%d-%H%M%S)-$mode${TARGET_PA:+-$TARGET_PA}
 	mkdir -p "$RUN"
@@ -109,32 +113,33 @@ run_once() {
 	fi
 
 	GDA_DB_MODE=$mode GDA_FLOOD_TRIGGER=$TRIGGER GDA_TARGET_PA=$TARGET_PA \
-	perf record -C "$CPU" -m 4M,256K --no-buildid -o "$RUN/ptt.data" \
+	perf record -C "$CPU" -m 4M,$AUX --no-buildid -o "$RUN/ptt.data" \
 		-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
 		-- stdbuf -oL -eL "$TEST" "$DEV" "$EID" 2 >>"$RUN/run.log" 2>&1 &
 	pid=$!
 
-	# 只有看到 perf.data 连续增长，才说明数据是增量落盘的，这时放行才有意义
-	for _ in $(seq 100); do
+	# perf.data 一开始只有文件头。比初始大小多出一块 4M 硬件缓冲，才说明 AUX
+	# 数据真的在增量落盘，这时放行才有意义。
+	for _ in $(seq 200); do
 		sleep 0.3
 		kill -0 $pid 2>/dev/null || break
 		cur=$(stat -c %s "$RUN/ptt.data" 2>/dev/null || echo 0)
+		[ "$base" = 0 ] && base=$cur
 		echo "  perf.data=$cur"
-		if [ "$cur" -gt "$prev" ]; then
-			grew=$((grew + 1))
-			prev=$cur
-			[ "$grew" -ge 3 ] && break
+		if [ "$cur" -ge $((base + 4 * 1024 * 1024)) ]; then
+			ok=1
+			break
 		fi
 	done
 
-	if [ "$grew" -ge 3 ]; then
+	if [ "$ok" = 1 ]; then
 		echo ">>> capture is flushing to disk, releasing GPU (mode=$mode)"
 		grep -E "filler page|pagemap|expected doorbell PA|target PA|doorbell gpu va" "$RUN/run.log"
 		sync
 		touch "$TRIGGER"
 		sync
 	else
-		echo "!!! perf.data never grew, NOT releasing the GPU"
+		echo "!!! perf.data did not grow by 4M, NOT releasing the GPU"
 		kill $pid 2>/dev/null
 	fi
 
@@ -142,9 +147,9 @@ run_once() {
 	sync
 	tail -5 "$RUN/run.log"
 	echo
-	echo "decode: perf report -i $RUN/ptt.data --stdio --dump-raw-trace | $HERE/ptt_decode.py"
+	echo "decode: perf report -i $RUN/ptt.data --stdio --dump-raw-trace | python3 $HERE/ptt_decode.py"
 	decode "$RUN"
-	[ "$grew" -ge 3 ]
+	[ "$ok" = 1 ]
 }
 
 if [ -z "$HOLE" ]; then
