@@ -57,6 +57,9 @@
 
 #define FLOOD_OUTER 200ul
 #define FLOOD_INNER 10000ul
+#define FLOOD_WARMUP_CHUNK 200000ul
+#define FLOOD_WARMUP_CHUNKS 300ul
+#define FLOOD_TRIGGER "/var/tmp/gda_flood_go"
 
 extern int gpu_poke_dram(void *gpu_ptr, unsigned int value);
 extern int gpu_stream_dram_start(void *gpu_ptr, unsigned int base, unsigned long iters);
@@ -678,7 +681,9 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	uintptr_t map_base = db_va & ~(uintptr_t)(os_pg - 1);
 	uintptr_t reg_off = db_va + UDMA_DOORBELL_OFFSET - map_base;
 	unsigned long outer = FLOOD_OUTER, inner = FLOOD_INNER;
+	unsigned long chunk = 0;
 	void *db_gpu = NULL, *dram_gpu = NULL;
+	const char *trigger;
 	unsigned int *dram;
 	const char *env;
 	int r;
@@ -733,6 +738,28 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 	printf("[flood] doorbell gpu va = 0x%lx\n",
 	       (unsigned long)((uintptr_t)db_gpu + reg_off));
 	printf("[flood] outer=%lu inner=%lu\n", outer, inner);
+
+	/*
+	 * 预热。先只写 filler 页，等外面确认 perf 真的在往盘上写了，再放行。
+	 * 没有这一步就只能赌：万一采集链路没在增量落盘，门铃那几条 TLP 会跟着
+	 * 机器一起消失，而代价是一次 BMC 重启。
+	 */
+	trigger = getenv("GDA_FLOOD_TRIGGER");
+	if (!trigger)
+		trigger = FLOOD_TRIGGER;
+	printf("[flood] warm-up: filler writes only, waiting for %s\n", trigger);
+	fflush(stdout);
+	for (chunk = 0; chunk < FLOOD_WARMUP_CHUNKS; chunk++) {
+		if (access(trigger, F_OK) == 0)
+			break;
+		if (gpu_stream_dram_start(dram_gpu, DRAM_STREAM_BASE,
+					  FLOOD_WARMUP_CHUNK) != 0)
+			break;
+		(void)gpu_stream_dram_wait();
+	}
+	printf("[flood] warm-up ended after %lu chunks, trigger %s\n", chunk,
+	       access(trigger, F_OK) == 0 ? "seen" : "NOT seen (timeout)");
+
 	printf("[flood] ==== DOORBELL WRITES START ====\n");
 	fflush(stdout);
 	sync();
