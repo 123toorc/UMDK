@@ -22,7 +22,7 @@ OUT=${OUT:-/var/tmp/gda-ns/$(date +%Y%m%d-%H%M%S)}
 BDF=${BDF:-0000:a1:00.0}
 PTT=${PTT:-hisi_ptt6_2}
 SYSFS=${SYSFS:-/sys/devices}
-CPU=${CPU:-192}
+CPU=${CPU:-}
 AUX=${AUX:-16M}
 OP=${OP:-both}
 COUNT=${COUNT:-100000}
@@ -44,6 +44,14 @@ port) REQ=$(cat "$SYSFS/$PTT/root_port_filters/${RP:-0000:a0:08.0}") || die "no 
 *) die "PTT_FILTER=$PTT_FILTER, want req|port" ;;
 esac
 mkdir -p "$OUT"
+TRIGGER=$OUT/go
+PMU_CPUS=$(cat "$SYSFS/$PTT/cpumask" 2>/dev/null)
+[ -n "$CPU" ] || CPU=${PMU_CPUS%%[,-]*}
+[ -n "$CPU" ] || CPU=192
+echo "[ptt] $PTT cpumask=${PMU_CPUS:-?} using -C $CPU, filter=${PTT_FILTER:-req}:$REQ"
+if pgrep -a -x perf; then
+	echo "!!! other perf processes are running (above); hisi_ptt allows one trace at a time"
+fi
 
 devctl() { setpci -s "$BDF" CAP_EXP+8.w; }
 show_devctl() {
@@ -75,17 +83,40 @@ set_ns() {
 
 # cell <ns> <reg> <op> <count>
 cell() {
-	local ns=$1 reg=$2 op=$3 n=$4 dir pa size sink rc
+	local ns=$1 reg=$2 op=$3 n=$4 dir pa size sink rc pid gate base cur perfmb raw
 	dir=$OUT/ns-$ns-$reg-$op
 	mkdir -p "$dir"
 	show_devctl "[before]" >"$dir/devctl.txt"
 	echo
 	echo "=== NoSnoopEn=$ns reg=$reg op=$op count=$n -> $dir"
-	NS_PROBE_ALLOW_HOLE=$([ "$reg" = hole ] && echo 1 || echo 0) \
+	rm -f "$TRIGGER"
+	# 和 ptt_doorbell_capture.sh 同一个流程：perf 放后台，ns_probe 先只写 sink 页，
+	# perf.data 多长出一块 4M 才放行目标访问
+	NS_PROBE_ALLOW_HOLE=$([ "$reg" = hole ] && echo 1 || echo 0) NS_PROBE_TRIGGER=$TRIGGER \
 	perf record -C "$CPU" -m 4M,$AUX --no-buildid -o "$dir/ptt.data" \
 		-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
-		-- "$PROBE" "$reg" "$op" "$n" >"$dir/run.log" 2>&1
+		-- stdbuf -oL -eL "$PROBE" "$reg" "$op" "$n" >"$dir/run.log" 2>&1 &
+	pid=$!
+	gate=NOFLOW
+	base=0
+	for _ in $(seq 200); do
+		sleep 0.3
+		kill -0 $pid 2>/dev/null || break
+		cur=$(stat -c %s "$dir/ptt.data" 2>/dev/null || echo 0)
+		[ "$base" = 0 ] && base=$cur
+		if [ "$cur" -ge $((base + 4 * 1024 * 1024)) ]; then
+			gate=OK
+			break
+		fi
+	done
+	echo "--- perf.data $base -> ${cur:-0} bytes before release: $gate"
+	touch "$TRIGGER"
+	wait $pid
 	rc=$?
+	perfmb=$(sed -n 's/.*Captured and wrote \([0-9.]* MB\).*/\1/p' "$dir/run.log" | tr -d ' ')
+	python3 "$HERE/ptt_raw_scan.py" "$dir/ptt.data" >"$dir/raw.txt" 2>"$dir/raw.err"
+	raw=$(sed -n 's/^decoded \([0-9]*\) 8DW packets.*/\1/p' "$dir/raw.err")
+	grep -E 'perf record|error|Error|failed' "$dir/run.log" | grep -v '^\[ns\]'
 	show_devctl "[after]" >>"$dir/devctl.txt"
 	grep '^\[ns\]' "$dir/run.log"
 	perf report -i "$dir/ptt.data" --stdio --dump-raw-trace 2>/dev/null |
@@ -105,6 +136,7 @@ cell() {
 	fi
 	python3 "$HERE/ptt_ns_summary.py" "$dir/tlp.txt" "$pa" "$size" "$sink" \
 		"$ns" "$reg" "$op" "$(sed -n 's/.*DevCtl=\(0x[0-9a-f]*\).*/\1/p' "$dir/devctl.txt" | paste -sd'>')" \
+		"$gate" "${perfmb:-?}" "${raw:-?}" \
 		>>"$OUT/summary.tsv"
 }
 
@@ -123,9 +155,10 @@ done
 echo
 echo "===== summary ($OUT/summary.tsv) ====="
 {
-	printf 'NoSnoopEn\treg\top\tDevCtl(before>after)\tMWr ns=0\tMWr ns=1\tMRd ns=0\tMRd ns=1\tRO=1\tsink MWr\tTLPs\tother GPU TLPs\n'
+	printf 'NoSnoopEn\treg\top\tDevCtl(before>after)\tgate\tperf\traw pkts\tMWr ns=0\tMWr ns=1\tMRd ns=0\tMRd ns=1\tRO=1\tsink MWr\tTLPs\tother GPU TLPs\n'
 	cat "$OUT/summary.tsv"
 } | column -t -s $'\t'
 echo
 echo "NS=1 counts on the target page are the answer: which NoSnoopEn x reg cells set the bit."
-echo "Trust a cell only if sink MWr is close to NS_PROBE_FLUSH (default 600000)."
+echo "Trust a cell only if gate=OK and sink MWr is close to NS_PROBE_FLUSH (default 600000)."
+echo "raw pkts comes from ptt_raw_scan.py (no perf report); if it is large but TLPs is 0, the perf report path is broken."

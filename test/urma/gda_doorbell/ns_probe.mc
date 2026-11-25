@@ -19,6 +19,9 @@
  * hisi_ptt 要攒满 4M 硬件缓冲才交给 AUX，perf 停的时候没满的那块会丢，
  * 10 万次访问只有 3.2M，不跟 filler 就整块丢掉。sink 写的条数也是抓包是否
  * 完整的对照。
+ *
+ * NS_PROBE_TRIGGER=<file>：和 ptt_doorbell_capture.sh 一样先预热，只写 sink 页，
+ * 直到这个文件出现（抓包脚本确认 perf.data 真的在长）才碰目标。
  */
 #include <mcr/mc_runtime.h>
 #include <errno.h>
@@ -37,6 +40,8 @@
 #define HOLE_MAX_COUNT 200ul
 #define DEFAULT_COUNT 100000ul
 #define DEFAULT_FLUSH 600000ul
+#define WARMUP_CHUNK 200000ul
+#define WARMUP_CHUNKS 300ul
 
 #define LOG(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
 
@@ -242,6 +247,19 @@ int main(int argc, char **argv)
 		return 3;
 	}
 
+	if (getenv("NS_PROBE_TRIGGER")) {
+		const char *trig = getenv("NS_PROBE_TRIGGER");
+		unsigned long c;
+
+		LOG("[ns] warm-up: sink writes only, waiting for %s\n", trig);
+		for (c = 0; c < WARMUP_CHUNKS && access(trig, F_OK) != 0; c++)
+			if (launch((unsigned int *)gpu, (unsigned int *)sink_gpu, 0, 0, 0, WARMUP_CHUNK))
+				return 1;
+		LOG("[ns] warm-up ended after %lu chunks, trigger %s\n", c,
+		    access(trig, F_OK) == 0 ? "seen" : "NOT seen (timeout)");
+	}
+
+	LOG("[ns] target access start\n");
 	if (launch((unsigned int *)gpu, (unsigned int *)sink_gpu, n, do_write, do_read, flush))
 		return 1;
 	LOG("[ns] done: sink=0x%08x\n", ((volatile unsigned int *)sink)[0]);
