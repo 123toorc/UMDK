@@ -7,6 +7,7 @@
 perf 把 TLP 头的每个 DW 按小端逐字节打印，倒过来才是 DW 的值。4DW 格式下
 DW2/DW3 分别是地址的 [63:32] 和 [31:2]。
 """
+import collections
 import re
 import sys
 
@@ -25,6 +26,7 @@ def rev(s):
 
 def main():
     dw = {}
+    ns_count = collections.Counter()
     for line in sys.stdin:
         m = PAT.search(line)
         if not m:
@@ -43,8 +45,14 @@ def main():
                    CPL_STATUS.get((d1 >> 13) & 7, '%d' % ((d1 >> 13) & 7))))
             continue
         addr = ((d2 << 32) | (d3 & ~3)) if fmt & 1 else (d2 & ~3)
-        print('%-6s req=%04x tag=%02x len=%-5d addr=0x%012x' %
-              (kind, d1 >> 16, (d1 >> 8) & 0xff, length or (1024 if fmt & 2 else 0), addr))
+        # DW0 bit 12 No Snoop, bit 13 Relaxed Ordering, bit 18 ID-based Ordering
+        ns, ro, ido = (d0 >> 12) & 1, (d0 >> 13) & 1, (d0 >> 18) & 1
+        ns_count[(kind, addr >> 32, ns)] += 1
+        print('%-6s req=%04x tag=%02x len=%-5d addr=0x%012x ns=%d ro=%d ido=%d' %
+              (kind, d1 >> 16, (d1 >> 8) & 0xff, length or (1024 if fmt & 2 else 0), addr,
+               ns, ro, ido))
+    for (kind, hi, ns), n in sorted(ns_count.items()):
+        print('  %-6s addr[47:32]=0x%04x ns=%d: %d' % (kind, hi, ns, n), file=sys.stderr)
 
 
 if __name__ == '__main__':

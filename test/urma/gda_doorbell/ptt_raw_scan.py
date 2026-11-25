@@ -4,6 +4,7 @@
 用于 perf record 没能正常收尾（机器挂死）的文件。
 用法: ptt_raw_scan.py ptt.data > tlp.txt   （统计信息打到 stderr）
 """
+import collections
 import struct
 import sys
 
@@ -14,6 +15,7 @@ KIND = {
     (0, 10): 'Cpl', (2, 10): 'CplD',
 }
 CPL_STATUS = {0: 'SC', 1: 'UR', 2: 'CRS', 4: 'CA'}
+NS_COUNT = collections.Counter()
 
 
 def log(*a):
@@ -28,8 +30,10 @@ def decode(d0, d1, d2, d3):
             kind, d1 >> 16, d2 >> 16, (d2 >> 8) & 0xff, length or (1024 if fmt & 2 else 0),
             CPL_STATUS.get((d1 >> 13) & 7, '%d' % ((d1 >> 13) & 7)))
     addr = ((d2 << 32) | (d3 & ~3)) if fmt & 1 else (d2 & ~3)
-    return '%-6s req=%04x tag=%02x len=%-5d addr=0x%012x' % (
-        kind, d1 >> 16, (d1 >> 8) & 0xff, length or (1024 if fmt & 2 else 0), addr)
+    ns, ro, ido = (d0 >> 12) & 1, (d0 >> 13) & 1, (d0 >> 18) & 1
+    NS_COUNT[(kind, addr >> 32, ns)] += 1
+    return '%-6s req=%04x tag=%02x len=%-5d addr=0x%012x ns=%d ro=%d ido=%d' % (
+        kind, d1 >> 16, (d1 >> 8) & 0xff, length or (1024 if fmt & 2 else 0), addr, ns, ro, ido)
 
 
 def main():
@@ -77,6 +81,8 @@ def main():
         npkt += 1
         print(decode(*dws[2:6]), 't=%d' % dws[7])
     log('decoded %d 8DW packets, %d slots without marker' % (npkt, nbad))
+    for (kind, hi, ns), n in sorted(NS_COUNT.items()):
+        log('  %-6s addr[47:32]=0x%04x ns=%d: %d' % (kind, hi, ns, n))
     if aux and not npkt:
         log('first 64 AUX bytes: ' + aux[:64].hex(' ', 4))
 
