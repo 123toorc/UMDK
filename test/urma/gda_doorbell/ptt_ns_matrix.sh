@@ -1,0 +1,113 @@
+#!/bin/bash
+#
+# No Snoop 矩阵：GPU DevCtl 的 Enable No Snoop 关/开 × 自有 DRAM 页 Mapped/IoMemory，
+# 每一格单独跑一次 ns_probe 并用 hisi_ptt 抓包，最后打印每格目标页 TLP 的 NS 位。
+#
+#   sudo ./ptt_ns_matrix.sh                 # 默认：off/on × mapped/io，写和读
+#   sudo HOLE=1 ./ptt_ns_matrix.sh          # 每个 NS 设置再加一格 0x700000000000 空洞读
+#   sudo NS_MODES=keep ./ptt_ns_matrix.sh   # 不改 DevCtl，只看当前配置
+#
+# 只碰自有 DRAM 页（以及显式打开的低半区空洞），不碰 UB、不碰 bit 47 以上，
+# 不会挂机。DevCtl 原值存到 $OUT/devctl.orig，退出时（包括 Ctrl-C）恢复。
+# 跑之前停掉其它用这张 GPU 的程序：No Snoop 开关对所有正在跑的业务都生效。
+set -u
+
+OUT=${OUT:-/var/tmp/gda-ns/$(date +%Y%m%d-%H%M%S)}
+BDF=${BDF:-0000:a1:00.0}
+PTT=${PTT:-hisi_ptt6_2}
+SYSFS=${SYSFS:-/sys/devices}
+CPU=${CPU:-192}
+AUX=${AUX:-16M}
+OP=${OP:-both}
+COUNT=${COUNT:-100000}
+REGS=${REGS:-mapped io}
+NS_MODES=${NS_MODES:-off on}
+HOLE=${HOLE:-0}
+PROBE=${PROBE:-./ns_probe}
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+die() { echo "$*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "need root"
+[ -x "$PROBE" ] || die "$PROBE missing, run ./build_ns_probe.sh"
+command -v setpci >/dev/null || die "setpci missing (pciutils)"
+REQ=$(cat "$SYSFS/$PTT/requester_filters/$BDF") || die "no PTT requester filter for $BDF on $PTT"
+mkdir -p "$OUT"
+
+devctl() { setpci -s "$BDF" CAP_EXP+8.w; }
+show_devctl() {
+	local v=$((16#$(devctl)))
+	printf '%s DevCtl=0x%04x RlxdOrd=%d NoSnoop=%d\n' "$1" "$v" $(((v >> 4) & 1)) $(((v >> 11) & 1))
+}
+
+ORIG=$(devctl) || die "cannot read DevCtl of $BDF"
+echo "$ORIG" >"$OUT/devctl.orig"
+lspci -s "$BDF" -vv 2>/dev/null | grep -A2 -E '^\s+DevCtl:' >"$OUT/devctl.lspci"
+show_devctl "[orig]" | tee "$OUT/devctl.txt"
+cat "$OUT/devctl.lspci"
+
+restore() {
+	setpci -s "$BDF" CAP_EXP+8.w="$ORIG"
+	show_devctl "[restored]" | tee -a "$OUT/devctl.txt"
+}
+trap restore EXIT
+trap 'exit 130' INT TERM
+
+set_ns() {
+	case $1 in
+	off) setpci -s "$BDF" CAP_EXP+8.w=0000:0800 ;;
+	on) setpci -s "$BDF" CAP_EXP+8.w=0800:0800 ;;
+	keep) ;;
+	*) die "NS_MODES entry $1, want off|on|keep" ;;
+	esac
+}
+
+# cell <ns> <reg> <op> <count>
+cell() {
+	local ns=$1 reg=$2 op=$3 n=$4 dir pa size sink
+	dir=$OUT/ns-$ns-$reg-$op
+	mkdir -p "$dir"
+	show_devctl "[before]" >"$dir/devctl.txt"
+	echo
+	echo "=== NoSnoopEn=$ns reg=$reg op=$op count=$n -> $dir"
+	NS_PROBE_ALLOW_HOLE=$([ "$reg" = hole ] && echo 1 || echo 0) \
+	perf record -C "$CPU" -m 4M,$AUX --no-buildid -o "$dir/ptt.data" \
+		-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
+		-- "$PROBE" "$reg" "$op" "$n" >"$dir/run.log" 2>&1
+	show_devctl "[after]" >>"$dir/devctl.txt"
+	grep '^\[ns\]' "$dir/run.log"
+	perf report -i "$dir/ptt.data" --stdio --dump-raw-trace 2>/dev/null |
+		python3 "$HERE/ptt_decode.py" >"$dir/tlp.txt" 2>"$dir/tally.txt"
+	pa=$(sed -n 's/.*target pa=\(0x[0-9a-f]*\) size=.*/\1/p' "$dir/run.log")
+	size=$(sed -n 's/.*target pa=0x[0-9a-f]* size=\(0x[0-9a-f]*\).*/\1/p' "$dir/run.log")
+	sink=$(sed -n 's/.*sink pa=\(0x[0-9a-f]*\).*/\1/p' "$dir/run.log")
+	if [ -z "$pa" ] || [ -z "$sink" ]; then
+		echo "!!! ns_probe did not report its pages, see $dir/run.log"
+		printf '%s\t%s\t%s\tFAILED\n' "$ns" "$reg" "$op" >>"$OUT/summary.tsv"
+		return
+	fi
+	python3 "$HERE/ptt_ns_summary.py" "$dir/tlp.txt" "$pa" "$size" "$sink" \
+		"$ns" "$reg" "$op" "$(sed -n 's/.*DevCtl=\(0x[0-9a-f]*\).*/\1/p' "$dir/devctl.txt" | paste -sd'>')" \
+		>>"$OUT/summary.tsv"
+}
+
+: >"$OUT/summary.tsv"
+for ns in $NS_MODES; do
+	set_ns "$ns"
+	show_devctl "[set $ns]"
+	for reg in $REGS; do
+		cell "$ns" "$reg" "$OP" "$COUNT"
+	done
+	if [ "$HOLE" = 1 ]; then
+		cell "$ns" hole read 200
+	fi
+done
+
+echo
+echo "===== summary ($OUT/summary.tsv) ====="
+{
+	printf 'NoSnoopEn\treg\top\tDevCtl(before>after)\tMWr ns=0\tMWr ns=1\tMRd ns=0\tMRd ns=1\tRO=1\tother GPU TLPs\n'
+	cat "$OUT/summary.tsv"
+} | column -t -s $'\t'
+echo
+echo "NS=1 counts on the target page are the answer: which NoSnoopEn x reg cells set the bit."
