@@ -3,15 +3,22 @@
  *
  *   ./ns_probe <reg> <op> [count]
  *     reg   mapped  自有 DRAM 页，mcHostRegister(Mapped)
- *           io      同样的自有 DRAM 页，mcHostRegister(IoMemory)，和门铃同一个 flag
- *           hole    0x700000000000 空洞（/dev/mem + IoMemory），只许读，
- *                   还要 NS_PROBE_ALLOW_HOLE=1。之前这个地址读过 200 次都活着
+ *           default 自有 DRAM 页，mcHostRegister(Default)
+ *           io      自有 DRAM 页，mcHostRegister(IoMemory)。MACA 对 RAM 页返回 2
+ *                   （实测），留着只为确认这一点
+ *           hole    0x700000000000 空洞（/dev/mem + IoMemory，和门铃同一个 flag），
+ *                   只许读，还要 NS_PROBE_ALLOW_HOLE=1。之前这个地址读过 200 次都活着
  *     op    write | read | both
  *     count GPU 访问次数，默认 100000；hole 固定上限 200
  *
  * 不用 URMA，不碰 UB，不碰 bit 47 以上的任何地址。目标 PA 会打印成
  * "[ns] target pa=0x... size=0x..."，抓包脚本按它从 trace 里挑出目标的 TLP。
- * 读出来的累加值写到另一页 Mapped 的 sink 页里，只写一次。
+ * 读出来的累加值写到另一页 Mapped 的 sink 页里。
+ *
+ * 目标访问之后再往 sink 页写 NS_PROBE_FLUSH 次（默认 600000，约 19M 的 TLP）。
+ * hisi_ptt 要攒满 4M 硬件缓冲才交给 AUX，perf 停的时候没满的那块会丢，
+ * 10 万次访问只有 3.2M，不跟 filler 就整块丢掉。sink 写的条数也是抓包是否
+ * 完整的对照。
  */
 #include <mcr/mc_runtime.h>
 #include <errno.h>
@@ -29,11 +36,12 @@
 #define HOLE_PA 0x700000000000ull
 #define HOLE_MAX_COUNT 200ul
 #define DEFAULT_COUNT 100000ul
+#define DEFAULT_FLUSH 600000ul
 
 #define LOG(...) do { printf(__VA_ARGS__); fflush(stdout); } while (0)
 
 __global__ void ns_probe_kernel(unsigned int *target, unsigned int *sink,
-				unsigned long n, int do_write, int do_read)
+				unsigned long n, int do_write, int do_read, unsigned long flush)
 {
 	unsigned int acc = 0;
 
@@ -46,6 +54,10 @@ __global__ void ns_probe_kernel(unsigned int *target, unsigned int *sink,
 	}
 	((volatile unsigned int *)sink)[0] = acc;
 	__threadfence_system();
+	for (unsigned long i = 0; i < flush; i++) {
+		((volatile unsigned int *)sink)[1 + (i & 63)] = 0xF1F10000u + (unsigned int)i;
+		__threadfence_system();
+	}
 }
 
 static uint64_t va_to_pa(void *va, size_t pg)
@@ -116,11 +128,12 @@ static int map_for_gpu(void *va, size_t len, unsigned int flags, void **gpu)
 	return (e == mcSuccess && *gpu) ? 0 : -1;
 }
 
-static int launch(unsigned int *target, unsigned int *sink, unsigned long n, int w, int r)
+static int launch(unsigned int *target, unsigned int *sink, unsigned long n, int w, int r,
+		  unsigned long flush)
 {
 	mcError_t e;
 
-	ns_probe_kernel<<<1, 1>>>(target, sink, n, w, r);
+	ns_probe_kernel<<<1, 1>>>(target, sink, n, w, r, flush);
 	e = mcGetLastError();
 	if (e != mcSuccess) {
 		LOG("[ns] launch err %d\n", (int)e);
@@ -146,6 +159,8 @@ int main(int argc, char **argv)
 	uint64_t pa = 0, sink_pa = 0;
 	void *host, *sink, *gpu = NULL, *sink_gpu = NULL;
 	int is_hole = 0;
+	const char *fenv = getenv("NS_PROBE_FLUSH");
+	unsigned long flush = fenv ? strtoul(fenv, NULL, 0) : DEFAULT_FLUSH;
 
 	if (!do_write && !do_read) {
 		fprintf(stderr, "usage: %s mapped|io|hole write|read|both [count]\n", argv[0]);
@@ -153,6 +168,8 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(reg, "mapped")) {
 		flags = REG_MAPPED;
+	} else if (!strcmp(reg, "default")) {
+		flags = 0x0;
 	} else if (!strcmp(reg, "io")) {
 		flags = REG_IO_MEMORY;
 	} else if (!strcmp(reg, "hole")) {
@@ -171,7 +188,7 @@ int main(int argc, char **argv)
 		if (n > HOLE_MAX_COUNT)
 			n = HOLE_MAX_COUNT;
 	} else {
-		fprintf(stderr, "usage: %s mapped|io|hole write|read|both [count]\n", argv[0]);
+		fprintf(stderr, "usage: %s mapped|default|io|hole write|read|both [count]\n", argv[0]);
 		return 2;
 	}
 
@@ -218,12 +235,14 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	LOG("[ns] reg=%s flags=0x%x op=%s count=%lu\n", reg, flags, op, n);
+	LOG("[ns] reg=%s flags=0x%x op=%s count=%lu flush=%lu\n", reg, flags, op, n, flush);
 	LOG("[ns] target pa=0x%llx size=0x%zx\n", (unsigned long long)pa, pg);
-	if (map_for_gpu(host, pg, flags, &gpu))
-		return 1;
+	if (map_for_gpu(host, pg, flags, &gpu)) {
+		LOG("[ns] REG_REFUSED: mcHostRegister flags=0x%x on this page\n", flags);
+		return 3;
+	}
 
-	if (launch((unsigned int *)gpu, (unsigned int *)sink_gpu, n, do_write, do_read))
+	if (launch((unsigned int *)gpu, (unsigned int *)sink_gpu, n, do_write, do_read, flush))
 		return 1;
 	LOG("[ns] done: sink=0x%08x\n", ((volatile unsigned int *)sink)[0]);
 	if (!is_hole && do_write && n)
