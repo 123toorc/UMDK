@@ -183,8 +183,8 @@ header(s, "GPU 直发 UB 门铃挂死：入站地址探测", "" if ONE else "1 /
 rect(s, 0.5, 1.05, 12.33, 0.62, BLUE_BG)
 text(s, 0.65, 1.08, 12.1, 0.58, [[
     ("结论  ", True, BLUE, 13),
-    ("GPU 发出的 48 位地址完整、正确，确实上了线，挂不挂与 bit 47 无关。门铃请求其实到了 UB 侧 BA，"
-     "被 BA 判为“不支持的 CHI 请求”直接 Fatal：路由是通的，卡在 RN-I 发出的请求类型/属性。", False, DARK, 12.5),
+    ("GPU 发出的 48 位地址完整、正确，确实上了线，挂不挂与 bit 47 无关。门铃请求路由到了 UB BA，但 GPU 读被 RN-I 转成 "
+     "ReadOnce（CPU 是 ReadNoSnp），BA 判“不支持的 CHI 请求”直接 Fatal；上半区空洞是另一回事：PA0 选不到链路、不回错误。", False, DARK, 12.5),
 ]], anchor=MSO_ANCHOR.MIDDLE)
 
 text(s, 0.5, 1.78, 6, 0.3, [[("访问路径：每个地址最终落到哪里", True, DARK, 13)]])
@@ -204,19 +204,19 @@ rp = box(s, cols["rp"][0], rni_y, cols["rp"][1], BH, "Root Port", "a0:08.0 · PT
 rni = box(s, cols["rni"][0], rni_y, cols["rni"][1], BH, "RN-I（PCIe 入口）", "查自己的 DAW/SAM", border=DARK)
 
 homes = [
-    ("HN-F（内存 Home）", "一致性 · 带 SLC"),
+    ("HN-F ／ DISP_PCIE", "DRAM ／ 低空洞默认目标"),
     ("HN-I（PCIe）", "经片间链路"),
     ("UB BA（CPU0 UDIE）", "FDM 证实已到达"),
-    ("未命中 / 默认路由？", "上半区 · 去向待 FDM"),
+    ("PA0 跨片端口", "CPU1 · 选不到链路"),
 ]
 downs = [
-    ("DDR 控制器", "落空可回错误"),
+    ("DDR ／ TODEF 回错", "都有响应（ER=1）"),
     ("RC · Bus 20", "socket 0 · 保证有完成包"),
-    ("BA 的 LSA 拒收", "unsupport_chi_req · Fatal"),
-    ("无人应答", "≈8.39 ms 超时兜底"),
+    ("BA 的 LSA 拒收", "ReadOnce 不收 · Fatal"),
+    ("不回错误（ER=0）", "≈8.39 ms 超时兜底"),
 ]
 tgts = [
-    ("0x0a0… DRAM ／ 0x7000… 空洞", "正常 ／ 快速报错，活", GREEN, GREEN_BG),
+    ("0x0a0… DRAM ／ 0x7000… 空洞", "正常 ／ TODEF 快速报错，活", GREEN, GREEN_BG),
     ("0x8000_2080_0000  CX-6 BAR", "跨 socket，快速返回，活", GREEN, GREEN_BG),
     ("0xb000_0045_4000  UDMA 门铃", "GPU：BA Fatal 挂死 ／ CPU：正常", RED, RED_BG),
     ("0xc000…  空洞", "读每次超时，累积后挂死", RED, RED_BG),
@@ -231,9 +231,9 @@ for i in range(4):
     box(s, cols["tgt"][0], y, cols["tgt"][1], BH, t, sub, border=c, fill=bg, sub_color=c)
     mid = y + BH / 2
     arrow(s, cols["rni"][0] + cols["rni"][1], rni_y + BH / 2, cols["home"][0], mid,
-          color=edge_tone[i], dashed=(i == 3))
+          color=edge_tone[i])
     arrow(s, cols["home"][0] + cols["home"][1], mid, cols["down"][0], mid,
-          color=edge_tone[i], dashed=(i == 3))
+          color=edge_tone[i])
     arrow(s, cols["down"][0] + cols["down"][1], mid, cols["tgt"][0], mid,
           color=GRAY if i == 2 else edge_tone[i], dashed=(i == 2))
 
@@ -250,37 +250,35 @@ no_shadow(c)
 tail = etree.SubElement(c.line._get_or_add_ln(), qn("a:tailEnd"))
 tail.set("type", "triangle")
 
-text(s, 5.12, 4.12, 0.3, 0.3, [[("?", True, RED, 14)]], align=PP_ALIGN.CENTER)
 text(s, 0.5, 4.78, 12.3, 0.3, [[
-    ("实线：已验证；GPU→门铃：已到达 BA、被拒收（BMC FDM #991），门铃本身从未收到；红色虚线：上半区空洞去向未确认；"
-     "蓝线：CPU 访问同一门铃，正常。", False, GRAY, 10),
+    ("路径由 BMC FDM 确认：门铃 #987 读、#988/#991 写，被 BA 拒收、从未到门铃（虚线）；低空洞 #1056；高空洞 #1058；蓝线：CPU 写门铃正常。", False, GRAY, 10),
 ]])
 
 rows = [
     ["目标地址", "bit47", "归属", "结果", "证据"],
     ["0x0a0…", "0", "System RAM（填充页）", ("正常", GREEN, True), "数百万条 MWr64，地址与 pagemap 一致"],
-    ["0x7000_0000_0000", "0", "空洞", ("活（读回错误）", GREEN, True), "190 条 MRd64 + 190 条写回"],
+    ["0x7000_0000_0000", "0", "空洞", ("活（读回错误）", GREEN, True), "190 条 MRd64 + 190 条写回；FDM：DISP_PCIE TODEF 回错，opcode 0x3"],
     ["0x8000_2080_0000", "1", "CX-6 BAR，PCI Bus 20（另一 socket）", ("活，快", GREEN, True), "197 条 MRd64；200 次读 2112 ms；读回 0xffffffff"],
-    ["0xb000_0045_4000", "1", "UDMA 门铃（UB_BUS_CTL1）", ("死（BA Fatal）", RED, True), "FDM：CPU0 UDIE BA Fatal，lsa_resv_unsupport_chi_req；读写都挂"],
+    ["0xb000_0045_4000", "1", "UDMA 门铃（UB_BUS_CTL1）", ("死（BA Fatal）", RED, True), "FDM：CPU0 UDIE BA Fatal bit 2，读写都有；MAR 类全 0"],
     ["0xc000_2080_0000", "1", "空洞（UB_BUS_CTL1 之上）", ("超时累积后死", RED, True), "55 条 MRd64、98 条写回；每次读 ≈8.39 ms；约 55 次后 MRd 消失"],
-    ["0xc000_0000_0000", "1", "空洞（同上）", ("死", RED, True), "trace 待解析"],
+    ["0xc000_0000_0000", "1", "空洞（同上）", ("死", RED, True), "FDM #1058：PA0 地址译码、链路选择失败，不回错（ER=0）"],
 ]
 table(s, 0.5, 5.1, 12.33, [1.75, 0.6, 3.1, 1.45, 5.43], rows, size=10, row_h=0.3)
 
 # ---------------- Slide 2 ----------------
 s = prs.slides.add_slide(BLANK)
-header(s, "门铃：请求到了 UB 的 BA，被拒收的是 CHI 请求本身", "2 / 2")
+header(s, "两种死法：门铃被 UB BA 拒收（ReadOnce），高位空洞卡在 PA0", "2 / 2")
 
 text(s, 0.5, 1.05, 6.3, 0.3, [[("假设逐一检验", True, DARK, 13)]])
 hyp = [
     ["假设", "判断", "依据"],
     ["GPU/驱动把地址截断成 47 位", ("排除", GRAY, True), "PTT 线上看到完整 bit 47"],
     ["bit 47 以上 PCIe 入站一律不通", ("排除", GRAY, True), "0x8000… 跨 socket BAR 快速返回"],
-    ["RN-I 的 DAW 缺 UB 窗口（门铃）", ("排除", GRAY, True), "FDM：请求已到 CPU0 的 UB BA 才报错"],
-    ["RN-I 发出的 CHI 请求类型/属性 BA 不支持", ("最可能", AMBER, True), "位名 lsa_resv_unsupport_chi_req；CPU 的 Device NoSnp 能过"],
-    ["地址非法 / 鉴权 / 超时", ("排除", GRAY, True), "MAR_AUTH、TIMEOUT、ILLEGAL_ADDR、POISON 全 0"],
-    ["上半区空洞与门铃同一机制", ("待查", BLUE, True), "死法不同：逐次 8.39 ms 超时 vs 一次 Fatal"],
-    ["credit 超时是起因", ("后果", MID, True), "Corrected，18 s 与 2.5 min 后，在 GPU 所在 CPU1"],
+    ["RN-I 的 DAW 缺 UB 窗口（门铃）", ("排除", GRAY, True), "FDM：读写都到了 CPU0 的 UB BA 才报错"],
+    ["RN-I 发的 CHI 请求类型 BA 不支持", ("最可能", AMBER, True), "GPU 读 = ReadOnce(0x3)，CPU = ReadNoSnp(0x4)；BA 位 2"],
+    ["地址非法 / 鉴权 / 超时（门铃）", ("排除", GRAY, True), "MAR 状态位全 0；#987 的 MAR 值是残留"],
+    ["空洞与门铃同一机制", ("否", GRAY, True), "空洞死在 PA0：选不到链路且不回错（ER=0）"],
+    ["credit 超时 / link break 是起因", ("后果", MID, True), "都在 Fatal 之后或复位前后，Corrected"],
 ]
 table(s, 0.5, 1.4, 6.3, [2.55, 0.75, 3.0], hyp, size=9.5, row_h=0.42,
       tones=[None, None, None, AMBER_BG, None, None, None])
@@ -288,11 +286,11 @@ table(s, 0.5, 1.4, 6.3, [2.55, 0.75, 3.0], hyp, size=9.5, row_h=0.42,
 text(s, 7.15, 1.05, 5.7, 0.3, [[("推理链", True, DARK, 13)]])
 reasons = [
     ("地址对，也发出去了。", "root port 上看到完整 48 位地址，GPU 和驱动没问题。"),
-    ("请求到了 UB 侧，路由是通的。", "FDM #991 由 CPU0 UDIE 的 BA 报出，GPU 在 CPU1：RN-I 的 SAM/DAW 把它跨 socket 送到了 UB。"),
-    ("BA 拒收的是请求本身。", "位名为“保留/不支持的 CHI 请求”，地址、鉴权、超时、毒化类寄存器全 0。"),
-    ("CPU 与 GPU 发的不是同一种 CHI 请求。", "CPU 门铃映射 pgprot_noncached = Device-nGnRnE → ReadNoSnp/WriteNoSnpPtl；RN-I 按 TLP 属性转换，读写都被拒，指向两者共有的属性（可监听性 / MemAttr）。"),
-    ("写什么值与挂死无关。", "第一笔就 Fatal，读也挂，载荷到不了门铃。"),
-    ("空洞不能再拿来反证门铃。", "0xc000… 逐次 8.39 ms 超时、累积后挂，可能真无人认领，需该次 FDM。"),
+    ("门铃请求到了 UB，路由是通的。", "读（#987）和写（#988、#991）都由 CPU0 UDIE 的 BA 报 Fatal，GPU 在 CPU1：跨 socket 送到了正确的主人。"),
+    ("BA 拒收的是请求类型。", "位名“保留/不支持的 CHI 请求”；地址、鉴权、超时类状态位全 0。"),
+    ("GPU 的读是 ReadOnce，CPU 的是 ReadNoSnp。", "低空洞记录 #1056 的 opcode 0x3 = ReadOnce（可监听）；CPU 门铃映射 Device-nGnRnE → ReadNoSnp 0x4。写的 opcode 未记录，推测是 WriteUnique*。"),
+    ("低空洞活：默认目标回了错误。", "DISP_PCIE 以 TODEF 应答，ERR_STATUS 的 ER=1，GPU 很快拿到完成包。"),
+    ("高空洞死：PA0 选不到链路、不回话。", "#1058 地址译码失败、ER=0、AV=0：读只能等 ≈8.39 ms 超时，累积后挂死。"),
 ]
 for i, (h, b) in enumerate(reasons):
     y = 1.42 + i * 0.58
@@ -302,23 +300,23 @@ for i, (h, b) in enumerate(reasons):
 rect(s, 0.5, 4.95, 6.05, 1.85, LIGHT)
 text(s, 0.65, 5.0, 5.8, 1.8, [
     [("下一步（不需要再挂机）", True, DARK, 12.5)],
-    [("1  查已有 PTT 里 GPU 请求的 TLP 属性：", True, DARK, 10.5),
-     ("TLP DW0 的 bit 12（No Snoop）、bit 13（Relaxed Ordering）。NS=0 时 RN-I 多半发可监听请求。", False, MID, 10.5)],
-    [("2  调另外两次的 FDM：", True, DARK, 10.5),
-     ("0xc000_2080_0000（也是 BA 位 2 = 同一机制；无 BA 记录 = 真未命中）和 0x8000_2080_0000（应无 Fatal）。", False, MID, 10.5)],
+    [("1  查已有 PTT 里 GPU 请求的 No Snoop 位：", True, DARK, 10.5),
+     ("TLP DW0 bit 12。预期 NS=0，这正是 RN-I 发 ReadOnce 的原因，NS=1 是可试的开关。", False, MID, 10.5)],
+    [("2  让固件确认：", True, DARK, 10.5),
+     ("NS=1 时 RN-I 是否改发 ReadNoSnp / WriteNoSnp*；确认前不再让 GPU 碰门铃。", False, MID, 10.5)],
 ])
 
 rect(s, 6.78, 4.95, 6.05, 1.85, AMBER_BG)
 text(s, 6.93, 5.0, 5.8, 1.8, [
     [("要问固件的问题", True, DARK, 12.5)],
-    [("1  ", True, AMBER, 10.5), ("BA 的 LSA 接受哪些 CHI 请求（opcode、MemAttr、SnpAttr、Order、size）？lsa_resv_unsupport_chi_req 指的是哪个字段？", False, DARK, 10.5)],
-    [("2  ", True, AMBER, 10.5), ("a0 RC 的 RN-I 把入站 MRd/MWr（NS=0 与 NS=1）转成什么 CHI 请求？能否对 UB 窗口强制 Device/NoSnp？", False, DARK, 10.5)],
-    [("3  ", True, AMBER, 10.5), ("BA 收到不支持的请求为什么直接 Fatal，而不是回 NDERR 让 RC 报 UR？", False, DARK, 10.5)],
+    [("1  ", True, AMBER, 10.5), ("BA 的 LSA 接受哪些 CHI 请求？是否只收 ReadNoSnp / WriteNoSnp*，ReadOnce / WriteUnique 一律 Fatal？", False, DARK, 10.5)],
+    [("2  ", True, AMBER, 10.5), ("a0 RC 的 RN-I 能否对 UB 窗口强制发 NoSnp/Device 请求（或按 TLP NS 位切换）？", False, DARK, 10.5)],
+    [("3  ", True, AMBER, 10.5), ("2^47 以上无主地址为什么送到 PA0 且不回错？能否像低半区一样配一个默认错误目标？", False, DARK, 10.5)],
 ])
 
 text(s, 0.5, 6.9, 12.33, 0.5, [[
-    ("注：FDM 只覆盖 2026-11-17 14:16 那次门铃挂死（读/写未知）；位名语义来自固件寄存器名，ubus 驱动不解码此位"
-     "（memory.c 只解码 STATUS_3 的 18–31 位）；8.39 ms 基于“DW7 为 ns 增量”的假设；仅测一张卡、一个 root port。", False, GRAY, 9),
+    ("注：opcode 0x3 记录于低空洞的 DISP_PCIE，不是 BA 本身，推广到门铃基于“RN-I 按 TLP 属性而非地址选 opcode”；"
+     "ERR_STATUS 按 Arm RAS 布局解码；FDM 时间为 BMC 本地时间；8.39 ms 基于 DW7 为 ns 增量的假设。", False, GRAY, 9),
 ]])
 
 out = sys.argv[1]
