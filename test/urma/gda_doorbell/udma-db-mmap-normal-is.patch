@@ -1,0 +1,113 @@
+From: Cursor Agent <cursoragent@cursor.com>
+Subject: [PATCH] udma: debug mmap doorbell as Normal Inner Shareable
+
+Against: 123toorc/urma_driver branch sp4_driver
+Base-Commit: 722ac3b54c22490e5ae7957736836334684acd4c
+
+Debug-only control for the BA CHI snoop theory. Default remains
+pgprot_noncached (arm64 Device-nGnRnE -> ReadNoSnp/WriteNoSnp). When
+db_mmap_normal_is=1, UDMA_MMAP_JETTY_DSQE and UDMA_MMAP_JFC_PAGE use
+MT_NORMAL|PTE_SHARED (Normal Inner Shareable, cacheable) so a CPU
+store to the doorbell is expected to become a snoopable CHI request.
+
+pgprot_writecombine is intentionally NOT used: on arm64 it is
+MT_NORMAL_NC (Normal Non-Cacheable), which stays non-snoopable.
+
+Apply from urma_driver tree root on sp4_driver:
+  git apply path/to/udma-db-mmap-normal-is.patch
+
+---
+diff --git a/urma/hw/udma/udma_dev.h b/urma/hw/udma/udma_dev.h
+index b88ba69..8ea5286 100644
+--- a/urma/hw/udma/udma_dev.h
++++ b/urma/hw/udma/udma_dev.h
+@@ -21,6 +21,7 @@ extern uint32_t jfc_arm_mode;
+ extern bool dump_aux_info;
+ extern bool hugepage_enable;
+ extern bool jfc_share_enable;
++extern bool db_mmap_normal_is;
+ 
+ extern struct xarray g_seg_tree_table;
+ extern struct mutex g_seg_tree_mutex;
+diff --git a/urma/hw/udma/udma_main.c b/urma/hw/udma/udma_main.c
+index d4468f2..a2e31f6 100644
+--- a/urma/hw/udma/udma_main.c
++++ b/urma/hw/udma/udma_main.c
+@@ -47,6 +47,7 @@ uint32_t jfc_arm_mode;
+ bool dump_aux_info;
+ bool hugepage_enable = true;
+ bool jfc_share_enable = true;
++bool db_mmap_normal_is;
+ 
+ struct xarray g_seg_tree_table;
+ struct mutex g_seg_tree_mutex;
+@@ -1735,3 +1736,9 @@ MODULE_PARM_DESC(hugepage_enable, "Set huge page enable, default: 1(0:disable, 1
+ 
+ module_param(jfc_share_enable, bool, 0644);
+ MODULE_PARM_DESC(jfc_share_enable, "Set jfc share enable, default: 1(0:disable, 1:enable)");
++
++module_param(db_mmap_normal_is, bool, 0644);
++MODULE_PARM_DESC(db_mmap_normal_is,
++		 "DEBUG: map doorbell pages (JETTY_DSQE/JFC) as Normal Inner Shareable "
++		 "(MT_NORMAL|PTE_SHARED) instead of Device-nGnRnE. Expect BA "
++		 "lsa_resv_unsupport_chi_req if snoopable CHI is rejected. Default: 0");
+diff --git a/urma/hw/udma/udma_ctx.c b/urma/hw/udma/udma_ctx.c
+index d143a33..6b8452c 100644
+--- a/urma/hw/udma/udma_ctx.c
++++ b/urma/hw/udma/udma_ctx.c
+@@ -384,6 +384,39 @@ static int udma_mmap_kernel_buf(struct udma_dev *dev, struct ubcore_ucontext *uc
+ 	return 0;
+ }
+ 
++
++/*
++ * DEBUG: override Device-nGnRnE (pgprot_noncached) with Normal Inner Shareable.
++ *
++ * Why this prot (not pgprot_writecombine):
++ *   - Default doorbell mmap uses pgprot_noncached -> arm64 MT_DEVICE_nGnRnE ->
++ *     CHI ReadNoSnp / WriteNoSnp (CPU control path that succeeds today).
++ *   - pgprot_writecombine on arm64 is MT_NORMAL_NC (Normal Non-Cacheable).
++ *     That is still non-snoopable on CHI — not a valid snoop control.
++ *   - MT_NORMAL | PTE_SHARED is Normal, Inner Shareable, cacheable — the
++ *     same AttrIndx pattern hugepage/reserved-SQ already use in this file,
++ *     plus an explicit Inner Shareable SH encoding. CPU stores through this
++ *     mapping are expected to become snoopable CHI (WriteUnique* family).
++ */
++static void udma_mmap_set_db_normal_is(struct vm_area_struct *vma)
++{
++	vma->vm_page_prot = __pgprot(((~PTE_ATTRINDX_MASK) & vma->vm_page_prot.pgprot) |
++				     PTE_ATTRINDX(MT_NORMAL) | PTE_SHARED);
++}
++
++static void udma_mmap_maybe_db_snoopable(struct udma_dev *dev, struct vm_area_struct *vma,
++					 const char *which)
++{
++	if (!db_mmap_normal_is)
++		return;
++
++	udma_mmap_set_db_normal_is(vma);
++	dev_warn(dev->dev,
++		 "DEBUG db_mmap_normal_is=1: %s mapped Normal Inner Shareable "
++		 "(MT_NORMAL|PTE_SHARED), expect BA hang if snoopable CHI rejected\n",
++		 which);
++}
++
+ int udma_mmap(struct ubcore_ucontext *uctx, struct vm_area_struct *vma)
+ {
+ #define JFC_DB_UNMAP_BOUND 1
+@@ -401,6 +434,7 @@ int udma_mmap(struct ubcore_ucontext *uctx, struct vm_area_struct *vma)
+ 	cmd = get_mmap_cmd(vma);
+ 	switch (cmd) {
+ 	case UDMA_MMAP_JFC_PAGE:
++		udma_mmap_maybe_db_snoopable(udma_dev, vma, "JFC_PAGE");
+ 		if (io_remap_pfn_range(vma, vma->vm_start,
+ 				       jfc_arm_mode > JFC_DB_UNMAP_BOUND ?
+ 				       (uint64_t)udma_dev->db_base >> PAGE_SHIFT :
+@@ -409,6 +443,7 @@ int udma_mmap(struct ubcore_ucontext *uctx, struct vm_area_struct *vma)
+ 			return -EAGAIN;
+ 		break;
+ 	case UDMA_MMAP_JETTY_DSQE:
++		udma_mmap_maybe_db_snoopable(udma_dev, vma, "JETTY_DSQE");
+ 		return udma_mmap_jetty_dsqe(udma_dev, uctx, vma);
+ 	case UDMA_MMAP_HUGEPAGE:
+ 		if (udma_check_mmap_size(udma_dev, vma, UDMA_HUGEPAGE_SIZE))

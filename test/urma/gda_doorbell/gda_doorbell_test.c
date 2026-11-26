@@ -1,7 +1,7 @@
 /*
  * P0-1：GPU 敲 URMA 门铃
  *
- * use_gpu=0：CPU 敲门铃对照（原路径，会写门铃）。
+ * use_gpu=0：CPU 敲门铃对照（原路径 Device-nGnRnE，会写门铃，今天会成功）。
  * use_gpu=1：
  *   1. DRAM 对照：分配并 mlock 一页系统内存，打印 pagemap PA，
  *      mcHostRegister 后让 GPU 写入 0xA5A5A5A5，CPU 读回。不碰门铃。
@@ -9,6 +9,9 @@
  * use_gpu=2：门铃洪泛，用来在 hisi_ptt 里抓 GPU 发出的地址。由 GDA_DB_MODE 决定
  *      怎么碰门铃：none（默认，只写 filler，彩排整条链路），write，read。
  *      write 和 read 预期会挂死机器，需要 BMC 强制重启。
+ * use_gpu=3：CPU 一次 snoopable 门铃对照。要求 udma.ko 以 db_mmap_normal_is=1
+ *      加载（门铃页映射为 Normal Inner Shareable）。写一次门铃后预期挂死，
+ *      FDM 出现 lsa_resv_unsupport_chi_req（与 GPU 入站失败同一条理论）。
  *
  * 用法：
  *   ./gda_doorbell_test [dev_name] [eid_idx] [use_gpu]
@@ -331,6 +334,57 @@ static int ring_doorbell_cpu(struct udma_u_jetty_queue *sq, uint32_t pi)
 
 	printf("[cpu] CPU writes doorbell pi=%u (control)\n", pi);
 	*(volatile uint32_t *)db = pi;
+	return 0;
+}
+
+static int read_db_mmap_normal_is(void)
+{
+	FILE *f = fopen("/sys/module/udma/parameters/db_mmap_normal_is", "r");
+	char buf[32];
+	int v = -1;
+
+	if (!f)
+		return -1;
+	if (fgets(buf, sizeof(buf), f))
+		v = atoi(buf);
+	fclose(f);
+	return v;
+}
+
+/*
+ * One-shot CPU ring through the Normal Inner Shareable doorbell mapping.
+ * Expect hang + BA lsa_resv_unsupport_chi_req if the snoop theory holds.
+ */
+static int ring_doorbell_cpu_snoop_once(struct udma_u_jetty_queue *sq, uint32_t pi)
+{
+	void *db = (void *)((char *)sq->db.addr + UDMA_DOORBELL_OFFSET);
+	int param = read_db_mmap_normal_is();
+
+	printf("\n========== CPU SNOOP DB: one store, expect hang ==========\n");
+	if (param < 0) {
+		fprintf(stderr,
+			"[snoop-db] cannot read /sys/module/udma/parameters/db_mmap_normal_is\n"
+			"[snoop-db] rebuild/apply udma-db-mmap-normal-is.patch and reload udma.ko\n");
+		return -1;
+	}
+	if (param != 1) {
+		fprintf(stderr,
+			"[snoop-db] db_mmap_normal_is=%d (need 1). Remap still Device-nGnRnE.\n"
+			"[snoop-db] sudo rmmod udma; sudo insmod udma.ko db_mmap_normal_is=1 ...\n"
+			"[snoop-db] then re-run AFTER jetty/db mmap (param must be set before mmap).\n",
+			param);
+		return -1;
+	}
+
+	printf("[snoop-db] db_mmap_normal_is=1 (Normal Inner Shareable / MT_NORMAL|PTE_SHARED)\n");
+	printf("[snoop-db] doorbell va=%p offset=0x%x pi=%u\n", db, UDMA_DOORBELL_OFFSET, pi);
+	printf("[snoop-db] WARNING: if BA rejects snoopable CHI this store hangs the box;\n");
+	printf("[snoop-db] look for FDM DEVICE_RAS_STATUS_3 bit2 lsa_resv_unsupport_chi_req\n");
+	fflush(stdout);
+	fflush(stderr);
+	*(volatile uint32_t *)db = pi;
+	/* If we return, the theory did not hold (or mapping was still Device). */
+	printf("[snoop-db] store returned (unexpected if BA rejects snoopable)\n");
 	return 0;
 }
 
@@ -912,6 +966,7 @@ int main(int argc, char **argv)
 	int ret;
 
 	printf("=== P0-1: GPU knocks URMA doorbell (%s) ===\n",
+	       use_gpu == 3 ? "CPU SNOOP DB one-shot (expect hang)" :
 	       use_gpu == 2 ? "FLOOD, see GDA_DB_MODE" :
 	       use_gpu ? "GPU DRY RUN + DRAM poke, no doorbell write" : "CPU control");
 	printf("dev=%s eid_idx=%u use_gpu=%d\n\n", dev_name, eid_idx, use_gpu);
@@ -930,7 +985,7 @@ int main(int argc, char **argv)
 		goto out;
 	}
 
-	if (use_gpu) {
+	if (use_gpu == 1) {
 		int dram_ok = 0;
 		int db_ok = 0;
 
@@ -947,6 +1002,13 @@ int main(int argc, char **argv)
 	copy_wqe_to_next_slot(&lb, pi_baseline, &lay);
 
 	new_pi = lay.sq->pi + 1;
+
+	if (use_gpu == 3) {
+		ret = ring_doorbell_cpu_snoop_once(lay.sq, new_pi) == 0 ? 0 : 1;
+		/* Do not poll: hang is the expected outcome when the theory holds. */
+		goto out;
+	}
+
 	(void)ring_doorbell_cpu(lay.sq, new_pi);
 
 	got = poll_jfc(&lb, POLL_RETRY_DOORBELL);
