@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "maca_bdf.h"
 #include "udma_u_common.h"
 #include "urma_api.h"
 
@@ -354,7 +355,7 @@ static int load_maca(struct maca_ops *ops)
 		fprintf(stderr, "missing mcHostRegister/mcHostGetDevicePointer\n");
 		return -1;
 	}
-	return 0;
+	return check_gpu_bdf();
 }
 
 static void print_maps_line(uintptr_t va)
@@ -427,8 +428,8 @@ static void print_pagemap_pa(void *va, size_t pg)
 		printf("[dram] PFN is 0 (need root to read pagemap)\n");
 		return;
 	}
-	printf("[dram] PA=0x%lx  topbit=%d\n", (unsigned long)(pfn << 12),
-	       63 - __builtin_clzll(pfn << 12));
+	printf("[dram] PA=0x%lx  topbit=%d\n", (unsigned long)(pfn * pg),
+	       63 - __builtin_clzll(pfn * pg));
 	printf("[dram] compare this PA with bpftrace follow_pfn pa= on the doorbell page\n");
 }
 
@@ -801,12 +802,13 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 		if (access(trigger, F_OK) == 0)
 			break;
 		if (gpu_stream_dram_start(dram_gpu, DRAM_STREAM_BASE,
-					  FLOOD_WARMUP_CHUNK) != 0)
-			break;
-		(void)gpu_stream_dram_wait();
+					  FLOOD_WARMUP_CHUNK) != 0 || gpu_stream_dram_wait() != 0)
+			return;
 	}
 	printf("[flood] warm-up ended after %lu chunks, trigger %s\n", chunk,
 	       access(trigger, F_OK) == 0 ? "seen" : "NOT seen (timeout)");
+	if (access(trigger, F_OK) != 0)
+		return;
 
 	printf("[flood] ==== GPU ABOUT TO %s THE DOORBELL ====\n",
 	       mode == 1 ? "WRITE" : mode == 2 ? "READ" : "SKIP");
@@ -820,8 +822,10 @@ static void flood_doorbell_gpu(struct maca_ops *ops, struct loopback_ctx *lb)
 			       outer, inner, mode);
 	printf("[flood] launch rc=%d\n", r);
 	fflush(stdout);
-	if (r == 0)
-		(void)gpu_stream_dram_wait();
+	if (r != 0 || gpu_stream_dram_wait() != 0) {
+		fflush(stdout);
+		_exit(1);
+	}
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 
 	printf("[flood] kernel took %.3f ms for %lu target accesses\n",

@@ -4,9 +4,10 @@
 用法：
     perf report -i ptt.data --stdio --dump-raw-trace | ptt_decode.py
 
-perf 把 TLP 头的每个 DW 按小端逐字节打印，倒过来才是 DW 的值。4DW 格式下
+默认兼容旧 perf 的小端字节显示。新版按高字节先显示时，用 --byte-order big。4DW TLP 下
 DW2/DW3 分别是地址的 [63:32] 和 [31:2]。
 """
+import argparse
 import collections
 import re
 import sys
@@ -20,18 +21,17 @@ KIND = {
 CPL_STATUS = {0: 'SC', 1: 'UR', 2: 'CRS', 4: 'CA'}
 
 
-def rev(s):
-    return int(''.join(reversed(s.split())), 16)
-
-
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--byte-order', choices=['little', 'big'], default='little')
+    args = parser.parse_args()
     dw = {}
     ns_count = collections.Counter()
     for line in sys.stdin:
         m = PAT.search(line)
         if not m:
             continue
-        dw[int(m.group(2))] = rev(m.group(1))
+        dw[int(m.group(2))] = int.from_bytes(bytes.fromhex(m.group(1)), args.byte_order)
         if len(dw) != 4:
             continue
         d0, d1, d2, d3 = dw[0], dw[1], dw[2], dw[3]

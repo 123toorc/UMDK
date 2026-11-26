@@ -24,6 +24,7 @@
  * 直到这个文件出现（抓包脚本确认 perf.data 真的在长）才碰目标。
  */
 #include <mcr/mc_runtime.h>
+#include "maca_bdf.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -167,6 +168,11 @@ int main(int argc, char **argv)
 	const char *fenv = getenv("NS_PROBE_FLUSH");
 	unsigned long flush = fenv ? strtoul(fenv, NULL, 0) : DEFAULT_FLUSH;
 
+	if (check_gpu_bdf() != 0)
+		return 1;
+	if (argc == 2 && !strcmp(reg, "--check-bdf"))
+		return getenv("GDA_EXPECT_BDF") ? 0 : 2;
+
 	if (!do_write && !do_read) {
 		fprintf(stderr, "usage: %s mapped|io|hole write|read|both [count]\n", argv[0]);
 		return 2;
@@ -203,9 +209,9 @@ int main(int argc, char **argv)
 	}
 
 	sink = alloc_dram_page(pg, &sink_pa);
-	if (!sink || map_for_gpu(sink, pg, REG_MAPPED, &sink_gpu))
+	if (!sink || !sink_pa || (sink_pa >> 47) || map_for_gpu(sink, pg, REG_MAPPED, &sink_gpu))
 		return 1;
-	LOG("[ns] sink pa=0x%llx (Mapped, one write at the end)\n", (unsigned long long)sink_pa);
+	LOG("[ns] sink pa=0x%llx (Mapped; warm-up in upper half, trailing writes in lower half)\n", (unsigned long long)sink_pa);
 
 	if (is_hole) {
 		int fd;
@@ -250,13 +256,16 @@ int main(int argc, char **argv)
 	if (getenv("NS_PROBE_TRIGGER")) {
 		const char *trig = getenv("NS_PROBE_TRIGGER");
 		unsigned long c;
+		unsigned int *warm = (unsigned int *)((char *)sink_gpu + pg / 2);
 
 		LOG("[ns] warm-up: sink writes only, waiting for %s\n", trig);
 		for (c = 0; c < WARMUP_CHUNKS && access(trig, F_OK) != 0; c++)
-			if (launch((unsigned int *)gpu, (unsigned int *)sink_gpu, 0, 0, 0, WARMUP_CHUNK))
+			if (launch((unsigned int *)gpu, warm, 0, 0, 0, WARMUP_CHUNK))
 				return 1;
 		LOG("[ns] warm-up ended after %lu chunks, trigger %s\n", c,
 		    access(trig, F_OK) == 0 ? "seen" : "NOT seen (timeout)");
+		if (access(trig, F_OK) != 0)
+			return 1;
 	}
 
 	LOG("[ns] target access start\n");

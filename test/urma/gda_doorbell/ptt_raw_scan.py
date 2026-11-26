@@ -38,36 +38,37 @@ def decode(d0, d1, d2, d3):
 
 def main():
     buf = open(sys.argv[1], 'rb').read()
-    if buf[:8] != b'PERFILE2':
+    if len(buf) < 56 or buf[:8] != b'PERFILE2':
         sys.exit('not a perf.data file')
     off = struct.unpack_from('<Q', buf, 40)[0]
-    end = off + (struct.unpack_from('<Q', buf, 48)[0] or len(buf) - off)
-
-    last_nz = end
-    while last_nz > 0 and buf[last_nz - 1] == 0:
-        last_nz -= 1
-    log('file %d bytes, data starts at %d, last non-zero byte at %d (%d trailing zero bytes)'
-        % (end, off, last_nz, end - last_nz))
+    if off < 56 or off > len(buf):
+        sys.exit('invalid perf data section offset')
+    declared = struct.unpack_from('<Q', buf, 48)[0]
+    end = min(off + declared, len(buf)) if declared else len(buf)
+    partial = bool(declared and off + declared > len(buf))
 
     aux = bytearray()
     nrec = naux = 0
     while off + 8 <= end:
         typ, misc, size = struct.unpack_from('<IHH', buf, off)
-        if size < 8 or off + size > end:
+        if size < (16 if typ == AUXTRACE else 8) or off + size > end:
+            partial = True
             log('record walk stopped at %d: type=%d size=%d' % (off, typ, size))
             break
         nrec += 1
         if typ == AUXTRACE:
             plen = struct.unpack_from('<Q', buf, off + 8)[0]
             p = off + size
-            got = buf[p:p + plen]
+            got = buf[p:min(p + plen, end)]
             if len(got) < plen:
+                partial = True
                 log('AUXTRACE at %d truncated: want %d have %d' % (off, plen, len(got)))
             aux += got
             naux += 1
             off = p + plen
         else:
             off += size
+    partial |= off != end or len(aux) % 32 != 0
     log('walked %d records, %d AUXTRACE chunks, %d AUX bytes, walk ended at %d'
         % (nrec, naux, len(aux), off))
 
@@ -85,6 +86,11 @@ def main():
         log('  %-6s addr[47:32]=0x%04x ns=%d: %d' % (kind, hi, ns, n))
     if aux and not npkt:
         log('first 64 AUX bytes: ' + aux[:64].hex(' ', 4))
+
+    if partial:
+        sys.exit('partial perf data: complete 8DW packets emitted')
+    if not npkt:
+        sys.exit('no complete 8DW packets')
 
 
 if __name__ == '__main__':

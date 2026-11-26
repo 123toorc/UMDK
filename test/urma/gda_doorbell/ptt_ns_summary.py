@@ -1,47 +1,57 @@
 #!/usr/bin/env python3
-"""ns_probe 一格的结果：从 ptt_decode.py 的输出里挑出目标页的 TLP，按 NS/RO 计数。
+"""Count observed target requests from one GPU in an 8DW trace.
 
-用法: ptt_ns_summary.py tlp.txt TARGET_PA SIZE SINK_PA LABEL...
-stdout 打一行 TSV（LABEL..., 写 ns0, 写 ns1, 读 ns0, 读 ns1, ro1, sink 写, TLP 总数, 其它），
-stderr 打明细。
+The target and sink addresses must be PCIe addresses. The probe logs CPU PAs:
+using them here assumes identity DMA mapping on the capture platform.
 """
+import argparse
 import collections
 import re
 import sys
 
-LINE = re.compile(r'^(MRd\d\d|MWr\d\d)\s.*addr=0x([0-9a-f]+) ns=(\d) ro=(\d)')
+LINE = re.compile(r'^(MRd|MWr)(?:32|64)\s+req=([0-9a-f]+)\s+.*?addr=(0x[0-9a-f]+) ns=([01]) ro=([01])')
 
 
 def main():
-    path, pa, size, sink = sys.argv[1], int(sys.argv[2], 0), int(sys.argv[3], 0), int(sys.argv[4], 0)
-    labels = sys.argv[5:]
-    tgt = collections.Counter()
-    other = collections.Counter()
-    ro1 = total = 0
-    for line in open(path):
-        m = LINE.match(line)
-        if not m:
-            continue
-        total += 1
-        kind, addr, ns, ro = m.group(1)[:3], int(m.group(2), 16), m.group(3), m.group(4)
-        if pa <= addr < pa + size:
-            tgt[(kind, ns)] += 1
-            ro1 += ro == '1'
-        elif sink <= addr < sink + size:
-            other[('sink ' + kind, ns)] += 1
-        else:
-            other[('%s page 0x%x' % (kind, addr >> 12 << 12), ns)] += 1
-    for (k, ns), n in sorted(tgt.items()):
-        print('  target %s ns=%s: %d' % (k, ns, n), file=sys.stderr)
-    for (k, ns), n in other.most_common(8):
-        print('  other  %s ns=%s: %d' % (k, ns, n), file=sys.stderr)
-    sink_w = other[('sink MWr', '0')] + other[('sink MWr', '1')]
-    oth = ' '.join('%s:ns%s=%d' % (k.replace(' page ', '@'), ns, n)
-                   for (k, ns), n in other.most_common(4) if not k.startswith('sink MWr'))
-    print('\t'.join(labels + [str(tgt[('MWr', '0')]), str(tgt[('MWr', '1')]),
-                              str(tgt[('MRd', '0')]), str(tgt[('MRd', '1')]),
-                              str(ro1), str(sink_w), str(total), oth or '-']))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--req', required=True, type=lambda s: int(s, 16))
+    parser.add_argument('--op', required=True, choices=['write', 'read', 'both'])
+    parser.add_argument('path')
+    for field in ('target', 'size', 'sink'):
+        parser.add_argument(field, type=lambda s: int(s, 0))
+    parser.add_argument('labels', nargs='*')
+    args = parser.parse_args()
+    target = collections.Counter()
+    warm = tail = total = ro1 = 0
+    with open(args.path) as trace:
+        for line in trace:
+            match = LINE.match(line)
+            if not match:
+                continue
+            kind, requester, addr, ns, ro = match.groups()
+            if int(requester, 16) != args.req:
+                continue
+            total += 1
+            addr = int(addr, 16)
+            if args.target <= addr < args.target + args.size:
+                target[kind, ns] += 1
+                ro1 += ro == '1'
+            elif kind == 'MWr' and args.sink <= addr < args.sink + args.size:
+                if addr >= args.sink + args.size // 2:
+                    warm += 1
+                elif addr != args.sink:  # exclude the accumulator store
+                    tail += 1
+
+    writes = [target['MWr', ns] for ns in ('0', '1')]
+    reads = [target['MRd', ns] for ns in ('0', '1')]
+    status = 'OBSERVED'
+    if (args.op != 'read' and not sum(writes)) or (args.op != 'write' and not sum(reads)):
+        status = 'NO_TARGET_TLP'
+    elif not warm or not tail:
+        status = 'INCOMPLETE_CAPTURE'
+    print(*args.labels, status, *writes, *reads, ro1, warm, tail, total, sep='\t')
+    return int(status != 'OBSERVED')
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

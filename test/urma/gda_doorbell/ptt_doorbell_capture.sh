@@ -29,7 +29,7 @@
 #   - 程序在碰目标之前会等一个触发文件，脚本确认 perf.data 真的在增长之后才
 #     创建它。没有这一步就是在赌，赌输的代价是一次重启。
 #
-# 重启之后用 ptt_decode.py 解码，命令见脚本末尾的输出。
+# 重启之后用 ptt_raw_scan.py 解码，命令见脚本末尾的输出。
 set -u
 
 HOLE=${HOLE:-}
@@ -47,7 +47,7 @@ BDF=${BDF:-0000:a1:00.0}
 RP=${RP:-0000:a0:08.0}
 PTT_FILTER=${PTT_FILTER:-req}
 CPU=${CPU:-192}
-TRIGGER=${TRIGGER:-/var/tmp/gda_flood_go}
+CUSTOM_TRIGGER=${TRIGGER:-}
 AUX=${AUX:-16M}
 TEST=${TEST:-./gda_doorbell_test}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -66,15 +66,18 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 # 旧的二进制不认识 GDA_DB_MODE，use_gpu=2 会悄悄退化成别的行为
-if ! grep -qa GDA_TARGET_PA "$TEST"; then
-	echo "$TEST is stale (no GDA_DB_MODE/GDA_TARGET_PA support), rebuild it first" >&2
+if ! grep -qa GDA_EXPECT_BDF "$TEST"; then
+	echo "$TEST is stale (missing runtime BDF check), rebuild it first" >&2
 	exit 1
 fi
 
 # req 按 GPU 的 requester id 过滤，只看得到 GPU 发出的请求；完成包的 DW1 是
 # 完成方 id，会被滤掉。port 按 Root Port 过滤，能看到回给 GPU 的完成包。
+# Convert the sysfs GPU requester ID even when the hardware filter is the whole port.
+gpu_filter=$(cat "/sys/devices/$PTT/requester_filters/$BDF") || exit 1
+printf -v gpu_rid '%04x' "$gpu_filter" || exit 1
 case $PTT_FILTER in
-req) REQ=$(cat "/sys/devices/$PTT/requester_filters/$BDF") || exit 1 ;;
+req) REQ=$gpu_filter ;;
 port) REQ=$(cat "/sys/devices/$PTT/root_port_filters/$RP") || exit 1 ;;
 *)
 	echo "PTT_FILTER=$PTT_FILTER, want req|port" >&2
@@ -84,12 +87,19 @@ esac
 
 ( while :; do sync; sleep 0.2; done ) &
 SYNCER=$!
-trap 'kill $SYNCER 2>/dev/null' EXIT
+capture_pid=
+cleanup() {
+	if [ -n "$capture_pid" ]; then
+		kill "$capture_pid" 2>/dev/null
+		wait "$capture_pid" 2>/dev/null
+	fi
+	kill "$SYNCER" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 decode() {
-	perf report -i "$1/ptt.data" --stdio --dump-raw-trace 2>/dev/null |
-		python3 "$HERE/ptt_decode.py" >"$1/tlp.txt"
-	awk '{print $1,$NF}' "$1/tlp.txt" | sort | uniq -c | sort -rn | head
+	python3 "$HERE/ptt_raw_scan.py" "$1/ptt.data" >"$1/tlp.txt" 2>"$1/raw.err" || return 1
 }
 
 # 打印 /proc/iomem 里覆盖这个地址的条目，没有输出就是空洞
@@ -108,11 +118,12 @@ iomem_owner() {
 
 # run_once <mode>：完整跑一轮，结果目录写到 $RUN
 run_once() {
-	local mode=$1 base=0 cur=0 ok=0 pid
+	local mode=$1 base=0 cur=0 ok=0 pid rc
 
-	RUN=$OUT/$(date +%Y%m%d-%H%M%S)-$mode${TARGET_PA:+-$TARGET_PA}
-	mkdir -p "$RUN"
-	rm -f "$TRIGGER"
+	mkdir -p "$OUT" || return 1
+	RUN=$(mktemp -d "$OUT/$(date +%Y%m%d-%H%M%S)-$mode.XXXXXXXX") || return 1
+	TRIGGER=${CUSTOM_TRIGGER:-$RUN/go}
+	rm -f "$TRIGGER" || return 1
 	echo
 	echo "=== mode=$mode target=${TARGET_PA:-udma-doorbell} ptt=$PTT filter=$PTT_FILTER:$REQ cpu=$CPU"
 	echo "=== out=$RUN"
@@ -123,11 +134,12 @@ run_once() {
 		sleep 5
 	fi
 
-	GDA_DB_MODE=$mode GDA_FLOOD_TRIGGER=$TRIGGER GDA_TARGET_PA=$TARGET_PA \
+	GDA_EXPECT_BDF=$BDF GDA_DB_MODE=$mode GDA_FLOOD_TRIGGER=$TRIGGER GDA_TARGET_PA=$TARGET_PA \
 	perf record -C "$CPU" -m 4M,$AUX --no-buildid -o "$RUN/ptt.data" \
 		-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
 		-- stdbuf -oL -eL "$TEST" "$DEV" "$EID" 2 >>"$RUN/run.log" 2>&1 &
 	pid=$!
+	capture_pid=$pid
 
 	# perf.data 一开始只有文件头。比初始大小多出一块 4M 硬件缓冲，才说明 AUX
 	# 数据真的在增量落盘，这时放行才有意义。
@@ -147,20 +159,21 @@ run_once() {
 		echo ">>> capture is flushing to disk, releasing GPU (mode=$mode)"
 		grep -E "filler page|pagemap|expected doorbell PA|target PA|doorbell gpu va" "$RUN/run.log"
 		sync
-		touch "$TRIGGER"
+		touch "$TRIGGER" || return 1
 		sync
 	else
 		echo "!!! perf.data did not grow by 4M, NOT releasing the GPU"
 		kill $pid 2>/dev/null
 	fi
 
-	wait $pid
+	wait "$pid"
+	rc=$?
+	capture_pid=
 	sync
 	tail -5 "$RUN/run.log"
 	echo
-	echo "decode: perf report -i $RUN/ptt.data --stdio --dump-raw-trace | python3 $HERE/ptt_decode.py"
-	decode "$RUN"
-	[ "$ok" = 1 ]
+	echo "decode: python3 $HERE/ptt_raw_scan.py $RUN/ptt.data"
+	decode "$RUN" && [ "$ok" = 1 ] && [ "$rc" = 0 ] && grep -q "==== SURVIVED ====" "$RUN/run.log"
 }
 
 if [ -z "$HOLE" ]; then
@@ -195,11 +208,14 @@ if ! grep -q "doorbell mcHostRegister(IoMemory) rc=0" "$RUN/run.log" ||
 	exit 1
 fi
 hex=$(printf '%012x' $((HOLE & ~3)))
-if ! grep -q "^MWr64" "$RUN/tlp.txt"; then
+filler_pa=$(sed -n 's/^\[dram\] PA=0x\([0-9a-f]*\).*/\1/p' "$RUN/run.log")
+if [ -z "$filler_pa" ]; then echo "missing filler page PA" >&2; exit 1; fi
+printf -v filler '%012x' "$((16#$filler_pa))"
+if ! grep -Eq "^MWr(32|64) +req=$gpu_rid .* addr=0x$filler " "$RUN/tlp.txt"; then
 	echo "### rehearsal captured no filler writes, stop here" >&2
 	exit 1
 fi
-if grep -q "addr=0x$hex" "$RUN/tlp.txt"; then
+if grep -Eq "^(MRd|MWr)(32|64) +req=$gpu_rid .* addr=0x$hex " "$RUN/tlp.txt"; then
 	echo "### rehearsal sent TLPs to $HOLE although it must not, stop here" >&2
 	exit 1
 fi
@@ -209,11 +225,19 @@ BASE_RUN=$RUN
 echo
 echo "### step 2/2: GPU really ${DOORBELL}s $HOLE"
 [ "$DOORBELL" = none ] && exit 0
-run_once "$DOORBELL"
+run_once "$DOORBELL" || exit 1
 
 echo
 echo "### TLPs to $HOLE:"
-grep -c "addr=0x$hex" "$RUN/tlp.txt"
+case $DOORBELL in write) kind=MWr ;; read) kind=MRd ;; esac
+awk -v kind="$kind" -v req="req=$gpu_rid" -v addr="addr=0x$hex" '
+	substr($1, 1, 3) == kind && $2 == req {
+		for (i=3; i<NF; i++) if ($i == addr) { counts[$(i+1)]++; found=1 }
+	}
+	END {
+		for (ns in counts) print kind, ns, counts[ns]
+		if (!found) { print "NO_TARGET_TLP" > "/dev/stderr"; exit 1 }
+	}' "$RUN/tlp.txt" || exit 1
 echo "### completions back to the GPU, by status (includes ones for ordinary DRAM reads):"
 grep '^Cpl' "$RUN/tlp.txt" | awk '{print $1,$2,$NF}' | sort | uniq -c
 echo "### timing and read-back, rehearsal first (same filler work, no target access):"
