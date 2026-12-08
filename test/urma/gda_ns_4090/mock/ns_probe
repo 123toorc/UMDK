@@ -1,0 +1,55 @@
+#!/bin/bash
+# Fake ns_probe: same log lines as the real one, DevCtl via mock setpci.
+# "CUDA init" sets Enable No Snoop like the NVIDIA driver does (213f -> 293f).
+# MOCK_IO_NS: NS bit used for IoMemory target TLPs (RAM is always ns=0).
+# MOCK_REFUSE: reg name that CUDA refuses. MOCK_TRUNC: reg whose perf.data
+# is truncated with an AUX "truncated" record.
+[ "$1" = --check-bdf ] && { echo "[ns] cuda device 0 at ${GDA_EXPECT_BDF}"; exit 0; }
+reg=$1 op=$2 n=${3:-100000}
+bdf=${NS_PROBE_BDF:?}
+flush=${NS_PROBE_FLUSH:-2000}
+sink=0x2005678000 target=0x2001234000 pg=0x1000
+case $reg in hole|holew) target=${NS_PROBE_HOLE_PA:-0x700000000000} ;; iofile) target=0x600000010000 ;; esac
+case $reg in hole) [ $n -gt 200 ] && n=200 ;; holew|iofile) [ $n -gt 64 ] && n=64 ;; esac
+echo "[ns] cuda device 0 at $bdf"
+setpci -s "$bdf" CAP_EXP+8.w=0800:0800
+echo "[ns] devctl after_cuda_init=0x$(setpci -s "$bdf" CAP_EXP+8.w)"
+echo "[ns] sink pa=$sink (Mapped; warm-up in upper half, trailing writes in lower half)"
+w=0 r=0
+case $op in write) w=$n ;; read) r=$n ;; both) w=$n r=$n ;; esac
+echo "[ns] target pa=$target size=$pg"
+echo "[ns] expect writes=$w reads=$r flush=$flush"
+if [ "$reg" = "${MOCK_REFUSE:-}" ]; then
+	echo "[ns] REG_REFUSED: cudaHostRegister flags=0x5 on this page (nothing sent to the target)"
+	exit 3
+fi
+echo "[ns] warm-up: sink writes only, waiting for $NS_PROBE_TRIGGER"
+for _ in $(seq 100); do [ -e "$NS_PROBE_TRIGGER" ] && break; sleep 0.1; done
+[ -e "$NS_PROBE_TRIGGER" ] || { echo "[ns] warm-up ended, trigger NOT seen (timeout)"; exit 1; }
+echo "[ns] warm-up ended after 3 chunks (600000 sink writes), trigger seen"
+case $NS_PROBE_DEVCTL_NS in
+0) setpci -s "$bdf" CAP_EXP+8.w=0000:0800 ;;
+1) setpci -s "$bdf" CAP_EXP+8.w=0800:0800 ;;
+esac
+dv=$(setpci -s "$bdf" CAP_EXP+8.w)
+echo "[ns] devctl target_start=0x$dv ns_en=$(( (16#$dv >> 11) & 1 )) (requested $NS_PROBE_DEVCTL_NS)"
+echo "[ns] target access start"
+ns=0
+case $reg in hole|holew|iofile) [ "$NS_PROBE_DEVCTL_NS" = 1 ] && ns=${MOCK_IO_NS:-0} ;; esac
+span=64
+case $reg in hole|holew|iofile) span=1 ;; esac
+rbase=$(printf '0x%x' $((target + (span == 64 ? 256 : 0))))
+trunc=false; flags=0
+[ "$reg" = "${MOCK_TRUNC:-}" ] && { trunc=true; flags=1; }
+cat >"${MOCK_STATE:?}/spec" <<EOF
+{"req": "$(printf %04x $(( (16#${bdf:5:2} << 8) | (16#${bdf:8:2} << 3) | ${bdf:11:1} )))",
+ "aux_flags": $flags, "truncate": $trunc,
+ "streams": [["MWr64", "$(printf 0x%x $((sink + pg / 2 + 4)))", 64, 1500, 0],
+             ["MWr64", "$target", $span, $w, $ns],
+             ["MRd64", "$rbase", $span, $r, $ns],
+             ["MWr64", "$(printf 0x%x $((sink + 4)))", 64, $flush, 0]]}
+EOF
+dv=$(setpci -s "$bdf" CAP_EXP+8.w)
+echo "[ns] devctl target_end=0x$dv ns_en=$(( (16#$dv >> 11) & 1 ))"
+echo "[ns] done: sink=0x00000000"
+exit 0

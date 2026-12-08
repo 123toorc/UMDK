@@ -252,11 +252,15 @@ int main(int argc, char **argv)
 {
 	struct loopback_ctx lb;
 	struct udma_u_jetty_queue *sq;
-	const char *dev = argc > 1 ? argv[1] : "udmac1d1e2";
+	const char *dev = argc > 1 ? argv[1] : NULL;
 	uint32_t eid = argc > 2 ? (uint32_t)atoi(argv[2]) : 0;
 	urma_device_t *udev;
 	int ret = 1;
 
+	if (!dev) {
+		fprintf(stderr, "usage: %s <urma_dev> [eid]\n", argv[0]);
+		return 2;
+	}
 	printf("=== stage1: CPU UDMA doorbell baseline (default pgprot_noncached) ===\n");
 	printf("dev=%s eid=%u\n", dev, eid);
 	printf("NOTE: CPU doorbell stores travel over UB, not the GPU PCIe root port.\n");

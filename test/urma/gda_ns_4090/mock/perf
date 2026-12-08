@@ -1,0 +1,43 @@
+#!/bin/bash
+# Mock perf: "list" and "record -o FILE ... -- cmd". While cmd runs, grows FILE
+# so the warm-up gate opens (unless MOCK_NOFLOW=1); afterwards writes a real
+# PERFILE2 from the packet spec the fake probe left in $MOCK_STATE/spec.
+case $1 in
+list) echo "  hisi_ptt0_0/[cfg]/  [Kernel PMU event]"; echo "  hisi_ptt2_2/[cfg]/  [Kernel PMU event]"; exit 0 ;;
+record) ;;
+*) exit 1 ;;
+esac
+out=
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+	[ "$1" = -o ] && out=$2
+	shift
+done
+shift
+rm -f "${MOCK_STATE:?}/spec"
+: >"$out"
+"$@" &
+child=$!
+trap 'kill $child 2>/dev/null; wait $child; exit 143' TERM
+if [ "${MOCK_NOFLOW:-0}" != 1 ]; then
+	sleep 1
+	head -c $((5 * 1024 * 1024)) /dev/zero >"$out"
+fi
+wait $child
+rc=$?
+if [ -e "$MOCK_STATE/spec" ]; then
+	python3 - "$out" "$MOCK_STATE/spec" <<'EOF'
+import json, os, sys
+sys.path.insert(0, os.environ['MOCK_HERE'])
+from ptt_selftest import packet, write_perf_data
+spec = json.load(open(sys.argv[2]))
+req, pk = int(spec['req'], 16), []
+for kind, base, span, n, ns in spec['streams']:
+    base = int(base, 16)
+    pk += [packet(kind, req, base + (i % span) * 4, ns=ns) for i in range(n)]
+write_perf_data(sys.argv[1], pk, aux_flags=spec.get('aux_flags', 0))
+if spec.get('truncate'):
+    os.truncate(sys.argv[1], os.path.getsize(sys.argv[1]) - 100)
+EOF
+fi
+echo "[ perf record: Captured and wrote $(($(stat -c %s "$out") / 1024)) KB $out ]" >&2
+exit $rc

@@ -1,0 +1,14 @@
+#!/bin/bash
+# Mock setpci: DevCtl in $MOCK_STATE/devctl, LnkSta fixed.
+st=${MOCK_STATE:?}/devctl
+[ -e "$st" ] || echo 213f >"$st"
+reg=${*: -1}
+case $reg in
+CAP_EXP+8.w) cat "$st" ;;
+CAP_EXP+12.w) echo 1044 ;;
+CAP_EXP+8.w=*)
+	v=${reg#*=}; val=${v%%:*}; mask=${v#*:}; [ "$mask" = "$v" ] && mask=ffff
+	printf '%04x\n' $(( (16#$(cat "$st") & ~16#$mask) | (16#$val & 16#$mask) )) >"$st"
+	;;
+*) echo "mock setpci: unsupported $*" >&2; exit 1 ;;
+esac

@@ -77,27 +77,17 @@ static uint64_t va_to_pa(void *va, size_t pg)
 	return (ent & ((1ull << 55) - 1)) * pg;
 }
 
-static int check_gpu_bdf(void)
+/* CUDA ordinal of GDA_EXPECT_BDF (device 0 when unset), or -1. */
+static int pick_device(void)
 {
-	const char *expected = getenv("GDA_EXPECT_BDF");
-	char actual[32] = {0}, canonical[48];
-	unsigned int domain, bus, slot, function;
-	int end = 0;
+	const char *bdf = getenv("GDA_EXPECT_BDF");
+	int dev = 0;
 
-	if (!expected)
-		return 0;
-	if (cudaDeviceGetPCIBusId(actual, sizeof(actual), 0) != cudaSuccess)
+	if (bdf && *bdf && cudaDeviceGetByPCIBusId(&dev, bdf) != cudaSuccess) {
+		fprintf(stderr, "no CUDA device at %s\n", bdf);
 		return -1;
-	if (sscanf(actual, "%x:%x:%x.%x%n", &domain, &bus, &slot, &function, &end) != 4) {
-		domain = 0;
-		if (sscanf(actual, "%x:%x.%x%n", &bus, &slot, &function, &end) != 3)
-			end = 0;
 	}
-	if (!end || actual[end])
-		return -1;
-	snprintf(canonical, sizeof(canonical), "%04x:%02x:%02x.%x", domain, bus, slot,
-		 function);
-	return strcasecmp(canonical, expected) == 0 ? 0 : -1;
+	return dev;
 }
 
 static unsigned long env_ul(const char *name, unsigned long def)
@@ -111,7 +101,7 @@ int main(int argc, char **argv)
 {
 	struct gpu_db_urma *urma;
 	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
-	const char *dev = argc > 1 ? argv[1] : "udmac1d1e2";
+	const char *dev = argc > 1 ? argv[1] : NULL;
 	uint32_t eid = argc > 2 ? (uint32_t)atoi(argv[2]) : 0;
 	const char *mode_s = getenv("GDA_DB_MODE");
 	const char *trigger = getenv("NS_PROBE_TRIGGER");
@@ -126,8 +116,14 @@ int main(int argc, char **argv)
 	int mode = 0;
 	unsigned long chunk;
 
+	int cuda_dev;
+
 	if (argc == 2 && !strcmp(argv[1], "--check-bdf"))
-		return check_gpu_bdf() == 0 ? (getenv("GDA_EXPECT_BDF") ? 0 : 2) : 1;
+		return pick_device() < 0 ? 1 : 0;
+	if (!dev) {
+		fprintf(stderr, "usage: %s <urma_dev> [eid]\n", argv[0]);
+		return 2;
+	}
 
 	if (!mode_s || !*mode_s || !strcmp(mode_s, "none"))
 		mode = 0;
@@ -146,14 +142,13 @@ int main(int argc, char **argv)
 	    mode ? (mode == 1 ? "write" : "read") : "none");
 	LOG("WARNING: write/read can hang the box without PAB 0x01DC4403 (host inbound NoSnp).\n");
 
-	if (check_gpu_bdf() != 0)
-		return 1;
-	if (cudaSetDevice(0) != cudaSuccess) {
-		LOG("[cuda] cudaSetDevice failed\n");
+	cuda_dev = pick_device();
+	if (cuda_dev < 0 || cudaSetDevice(cuda_dev) != cudaSuccess) {
+		LOG("[cuda] cannot select CUDA device\n");
 		return 1;
 	}
-	cudaDeviceGetPCIBusId(bus, sizeof(bus), 0);
-	LOG("[cuda] device 0 at %s\n", bus);
+	cudaDeviceGetPCIBusId(bus, sizeof(bus), cuda_dev);
+	LOG("[cuda] device %d at %s\n", cuda_dev, bus);
 
 	urma = gpu_db_urma_open(dev, eid);
 	if (!urma) {

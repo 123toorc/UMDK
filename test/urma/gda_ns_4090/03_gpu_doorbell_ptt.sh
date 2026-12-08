@@ -1,80 +1,57 @@
 #!/bin/bash
 #
-# Stage 3 — GPU doorbell under hisi_ptt (DANGEROUS). Gated by GDA_GPU_DB=1.
+# Stage 3 — GPU rings the UDMA doorbell under hisi_ptt (DANGEROUS, optional).
 #
 #   sudo GDA_GPU_DB=1 GDA_DB_MODE=none ./03_gpu_doorbell_ptt.sh    # rehearsal
 #   sudo GDA_GPU_DB=1 GDA_DB_MODE=write ./03_gpu_doorbell_ptt.sh   # real write
 #
-# Requires stage 2 stamp (/var/tmp/gda-ns-4090-stage2.ok) unless FORCE=1.
+# Needs liburma (./build.sh stage3) and the stage 2 stamp unless FORCE=1.
 # WARNING: without host RC PAB windows set to 0x01DC4403 (inbound default
-# NoSnp), a GPU doorbell write can hang the machine. MetaX survival after PAB
-# still showed TLP ns=0 — PAB changes host CHI attrs, not endpoint NS.
+# NoSnp), a GPU doorbell write can hang the machine. PAB changes host CHI
+# attributes, not the endpoint TLP NS bit.
+#
+# Env: BDF PTT PTT_FILTER REQ CPU DEV (see gda_env.sh), EID, AUX, OUT, PROBE.
 #
 set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=gda_env.sh
+. "$HERE/gda_env.sh"
 
 OUT=${OUT:-/var/tmp/gda-ns-4090-db/$(date +%Y%m%d-%H%M%S)}
-BDF=${BDF:-}
-PTT=${PTT:-}
-SYSFS=${SYSFS:-/sys/devices}
-CPU=${CPU:-}
-AUX=${AUX:-16M}
-DEV=${DEV:-udmac1d1e2}
+AUX=${AUX:-64M}
 EID=${EID:-0}
 GDA_DB_MODE=${GDA_DB_MODE:-none}
-PROBE=${PROBE:-./gpu_db_probe}
-HERE=$(cd "$(dirname "$0")" && pwd)
+PROBE=${PROBE:-$HERE/gpu_db_probe}
 STAGE2_STAMP=${STAGE2_STAMP:-/var/tmp/gda-ns-4090-stage2.ok}
 MOCK=${MOCK:-0}
 
-die() { echo "$*" >&2; exit 1; }
-
 if [ "$MOCK" = 1 ]; then
 	echo "[mock] stage3 gated: GDA_GPU_DB=${GDA_GPU_DB:-} GDA_DB_MODE=$GDA_DB_MODE"
-	if [ "${GDA_GPU_DB:-}" != 1 ]; then
-		echo "[mock] would refuse without GDA_GPU_DB=1"
-		exit 0
-	fi
+	[ "${GDA_GPU_DB:-}" = 1 ] || { echo "[mock] would refuse without GDA_GPU_DB=1"; exit 0; }
 	echo "[mock] WARNING: write can hang without PAB 0x01DC4403"
-	echo "[mock] would run warm-up gate + perf on GPU doorbell IoMemory"
 	exit 0
 fi
 
 [ "${GDA_GPU_DB:-}" = 1 ] || die "refusing: set GDA_GPU_DB=1 explicitly (hang risk without PAB 0x01DC4403)"
-[ "$(id -u)" = 0 ] || die "need root"
+gda_need_root
 if [ ! -f "$STAGE2_STAMP" ] && [ "${FORCE:-0}" != 1 ]; then
 	die "stage 2 stamp missing ($STAGE2_STAMP). Run sudo ./02_gpu_safe_ns_matrix.sh first, or FORCE=1"
 fi
-[ -x "$PROBE" ] || [ -x "$HERE/gpu_db_probe" ] || die "gpu_db_probe missing, ./build.sh stage3"
-[ -x "$PROBE" ] || PROBE=$HERE/gpu_db_probe
+[ -x "$PROBE" ] || die "$PROBE missing, ./build.sh stage3 (needs liburma)"
 case $GDA_DB_MODE in
 none | write | read) ;;
 *) die "GDA_DB_MODE=$GDA_DB_MODE, want none|write|read" ;;
 esac
 
-command -v lspci >/dev/null || die "lspci missing"
-if [ -z "$BDF" ]; then
-	BDF=$(lspci -D -d 10de: | awk '/3D controller|VGA|Display/{print $1; exit}')
-fi
-[ -n "$BDF" ] && [ -e "/sys/bus/pci/devices/$BDF" ] || die "no NVIDIA GPU, set BDF"
-if [ -z "$PTT" ]; then
-	for p in "$SYSFS"/hisi_ptt*; do
-		[ -e "$p/requester_filters/$BDF" ] && PTT=${p##*/} && break
-	done
-fi
-[ -n "$PTT" ] || die "no hisi_ptt covers $BDF, set PTT"
-REQ=$(cat "$SYSFS/$PTT/requester_filters/$BDF") || die "no requester filter"
-PMU_CPUS=$(cat "$SYSFS/$PTT/cpumask" 2>/dev/null)
-[ -n "$CPU" ] || CPU=${PMU_CPUS%%[,-]*}
-[ -n "$CPU" ] || die "set CPU"
-
+gda_preflight
+gda_pick_dev
 mkdir -p "$OUT" || die "cannot create $OUT"
 export GDA_EXPECT_BDF=$BDF
-"$PROBE" --check-bdf || die "CUDA device 0 BDF != $BDF"
+"$PROBE" --check-bdf || die "CUDA cannot open GPU $BDF"
 
 echo "=== stage3: GPU doorbell PTT ==="
-echo "gpu=$BDF ptt=$PTT cpu=$CPU mode=$GDA_DB_MODE out=$OUT"
+echo "gpu=$BDF ptt=$PTT filter=$REQ cpu=$CPU dev=$DEV ($DEV_SRC) eid=$EID mode=$GDA_DB_MODE out=$OUT"
 echo "WARNING: GDA_DB_MODE=write|read can hang the box without PAB 0x01DC4403."
-echo "WARNING: even with PAB, TLP NS may stay 0 (host CHI attr change, not endpoint NS)."
 if [ "$GDA_DB_MODE" != none ]; then
 	echo "!!! Ctrl-C within 5 seconds to abort real doorbell access."
 	sleep 5
@@ -125,8 +102,8 @@ capture_pid=
 echo "gate=$gate rc=$rc"
 tail -20 "$OUT/run.log" || true
 if [ "$gate" = OK ] && [ -s "$OUT/ptt.data" ]; then
-	python3 "$HERE/ptt_raw_scan.py" "$OUT/ptt.data" >"$OUT/raw.txt" 2>"$OUT/raw.err" || true
-	echo "decode: $OUT/raw.txt (see stderr tally in raw.err)"
+	python3 "$HERE/ptt_raw_scan.py" "$OUT/ptt.data" >"$OUT/tlp.txt" 2>"$OUT/raw.err" || true
+	echo "decode: $OUT/tlp.txt (tally in $OUT/raw.err)"
 	grep -E 'REG_REFUSED|SURVIVED|ABOUT TO|ns\]' "$OUT/run.log" || true
 fi
 [ "$gate" = OK ] && [ "$rc" = 0 ]

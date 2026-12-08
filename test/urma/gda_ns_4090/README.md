@@ -1,71 +1,100 @@
-# gda_ns_4090 — RTX 4090 No Snoop / doorbell stages
+# gda_ns_4090 — does the RTX 4090 set PCIe No Snoop? (hisi_ptt)
 
-Three separate, sudo-run stages. Safe first. Reuses PTT decode / warm-up gate /
-sink flush / DevCtl save-restore patterns from `gda_ns_cuda` and `gda_doorbell`.
+Stage 2 is the main result and needs only CUDA + hisi_ptt. Stages 1 and 3
+are optional URMA doorbell experiments.
 
-| Stage | Script | Risk |
-|-------|--------|------|
-| 1 | `01_cpu_db_baseline.sh` | Safe — CPU Device-nGnRnE doorbell |
-| 2 | `02_gpu_safe_ns_matrix.sh` | Safe — pinned DRAM (± optional hole IoMemory) |
-| 3 | `03_gpu_doorbell_ptt.sh` | **Dangerous** — needs `GDA_GPU_DB=1` |
+| Script | What | Needs |
+|--------|------|-------|
+| `00_preflight.sh` | read-only host check | root |
+| `02_gpu_safe_ns_matrix.sh` | **No Snoop matrix** (RAM + IoMemory) | CUDA, perf, hisi_ptt |
+| `01_cpu_db_baseline.sh` | CPU UDMA doorbell baseline | liburma |
+| `03_gpu_doorbell_ptt.sh` | GPU rings UDMA doorbell — **can hang without PAB 0x01DC4403** | liburma, `GDA_GPU_DB=1` |
 
-## Build (on the 4090 host)
+Nothing is tied to one host: GPU BDF, root port, PTT unit, perf CPU,
+requester filter, URMA device, liburma prefix and CUDA arch are detected
+and printed; override with `BDF= PTT= PTT_FILTER=req|port REQ= CPU= DEV=
+I= LIBURMA= ARCH=` (see `gda_env.sh`).
 
-Point `I` at the isolate prefix (`lib/liburma.so`). **Compile without
-`sudo` / `run.sh`** — those flip `$HOME` to `/root` and make the script pick
-system `/usr/lib64/liburma`, which is wrong for isolate workflows.
+## Build (as your user, not sudo)
 
 ```bash
 cd test/urma/gda_ns_4090
-# after ./isolate_umdk_gpu.sh → /home/tong/umdk_gpu_isolated:
-I=/home/tong/umdk_gpu_isolated CUDA_HOME=/usr/local/cuda ARCH=sm_89 ./build.sh
-# or:
-LIBURMA=/home/tong/umdk_gpu_isolated/lib/liburma.so ./build.sh
-# CUDA-only (no URMA):
-./build.sh stage2
+./build.sh stage2                          # ns_probe, CUDA only
+./build.sh                                 # + stage1/3 if liburma is found
+I=$HOME/umdk_gpu_isolated ./build.sh       # explicit isolate prefix
 ```
 
-Then run stage1 with the isolate runner if you want that `liburma`:
+## Run
 
 ```bash
-sudo /home/tong/umdk_gpu_isolated/run.sh ./01_cpu_db_baseline.sh
+sudo ./00_preflight.sh
+sudo ./02_gpu_safe_ns_matrix.sh                 # RAM + hole read
+sudo HOLE_WRITE=1 ./02_gpu_safe_ns_matrix.sh    # + IoMemory posted writes
 ```
 
-## Run (exact order)
+Preflight prints DevCtl, the GPU root port, which `hisi_ptt*` covers it,
+the IOMMU domain type and NVIDIA `RegistryDwords`, and refuses when no PTT
+lists the GPU in `requester_filters/` or the IOMMU domain translates (DMA*).
+Stage 2 also aborts if the first cell sees no PTT traffic.
+
+## Stage 2 cells
+
+DevCtl Enable No Snoop `NS_MODES="off on"` ×
+
+| reg | target | op/count | why |
+|-----|--------|----------|-----|
+| `mapped`, `default` | own pinned DRAM page | write+read, 100000 | coherent RAM: ns=0 expected |
+| `hole` (`HOLE=1`, default) | unclaimed low PA `0x700000000000` (`HOLE_PA=`), IoMemory | read, 200 | non-coherent read |
+| `holew` (`HOLE_WRITE=1`) | same hole, IoMemory | posted write, 64 | non-coherent write |
+| `iofile` (`IO_FILE=`) | page `IO_OFF` of a PCI BAR `resourceN`, dword `IO_REG` | `IO_OP`, 64 | write target you own |
+
+The NVIDIA driver sets DevCtl bit 11 at CUDA init
+(`kbifInitPcieDeviceControlStatus`). The probe therefore sets the requested
+bit itself after CUDA init, right before the target kernel, and logs DevCtl
+at target start/end (`DevCtl@target` column). The original value is restored
+on exit. All targets must be below 2^47 (no UB space).
+
+The low hole read was survived on node1 (TODEF error response from
+DISP_PCIE); a posted write to it goes the same path. PTT records the TLP at
+the root port before the RC decodes it, so the NS bit is visible either way.
+
+### Reading `summary.tsv` / `report.txt`
+
+`status` is one token: `NS1_SEEN` (some target TLP had NS=1), `NS0_ONLY`
+(exact expected count, all NS=0), `NS0_TARGET_INCOMPLETE`, `NO_TARGET_TLP`,
+`REG_REFUSED` (CUDA refused the registration, nothing sent), `NOFLOW`,
+`PROBE_FAILED`, `DECODE_FAILED`; `+DEVCTL_CHANGED` if DevCtl moved during
+the target kernel. `target` judges the target counts (`COMPLETE`, or
+`W=PARTIAL/R=...`), separately from `warm`, `tail/flush` and `capture`
+(`partial_perf` = perf.data damaged or AUX data lost; packets are still
+decoded). `gpu_ns1_any` counts NS=1 on any address from the GPU. Each cell dir
+has `run.log`, `tlp.txt`, `raw.err` and `pages.txt` (top GPU pages).
+
+### Why pinned RAM and IoMemory show ns=0 on the stock driver
+
+The GMMU PTE aperture decides NS: `SYS_COH` → snooped, `SYS_NONCOH` → No
+Snoop (when DevCtl allows). On non-fully-coherent GPUs (Ada) RM picks it from
+the `NVOS46_FLAGS_CACHE_SNOOP` flag that libcuda passes when mapping
+(`dmaAllocMapping_GM107`). The `nv_module_netlab` key
+`NVreg_RegistryDwords="RmSysmemNoSnoop=0x11"` forces `SYS_NONCOH` for
+IoMemory mappings only and logs each mapping's aperture in dmesg.
+
+### Decoder self-check
 
 ```bash
-sudo ./01_cpu_db_baseline.sh
-sudo ./02_gpu_safe_ns_matrix.sh
-sudo HOLE=1 ./02_gpu_safe_ns_matrix.sh
-sudo GDA_GPU_DB=1 GDA_DB_MODE=none ./03_gpu_doorbell_ptt.sh
-# only after stage 2 + host PAB 0x01DC4403 if you accept hang risk:
-sudo GDA_GPU_DB=1 GDA_DB_MODE=write ./03_gpu_doorbell_ptt.sh
+./ptt_selftest.py                           # synthetic NS=1 packets must decode
+./ptt_selftest.py --count-ns1 <cell>/ptt.data
 ```
 
-### Stage 1 notes
+## Stage 1 / 3
 
-Two `urma_post` WRITE loopbacks (CQE + payload). liburma rings the doorbell
-through the default Device-nGnRnE mmap. Raw WQE-copy replay is not used (it
-returns `ACK_TIMEOUT_ERR` / status=9 on this stack).
-
-CPU doorbell stores go over **UB**, not the GPU PCIe root port. `hisi_ptt` on
-the NVIDIA RP will **not** see them — the script prints that.
-
-### Stage 2 notes
-
-Matrix: DevCtl No Snoop off/on × Mapped/Default. Summary columns `MWr/MRd ns=0|1`
-plus sink warm/tail MWr (capture completeness). `HOLE=1` tries IoMemory on
-`0x700000000000`; if GeForce refuses, status is `REG_REFUSED`.
-
-### Stage 3 notes
-
-Refuses unless `GDA_GPU_DB=1`. Also expects stage-2 stamp unless `FORCE=1`.
-Without RC PAB windows set to `0x01DC4403`, a GPU doorbell write can hang the
-box (`lsa_resv_unsupport_chi_req`). PAB changes host inbound CHI attributes;
-endpoint TLP NS may still be 0.
+Stage 1: two `urma_post` WRITE loopbacks through the default Device-nGnRnE
+doorbell mmap. CPU doorbell stores go over UB, so PTT on the GPU root port
+does not see them. Stage 3 refuses without `GDA_GPU_DB=1` and the stage 2
+stamp (`FORCE=1` skips the stamp).
 
 ## Mock (no GPU)
 
 ```bash
-./mock_run.sh
+./mock_run.sh   # fake sysfs + mock lspci/setpci/perf/ns_probe in mock/
 ```
