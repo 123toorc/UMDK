@@ -221,7 +221,7 @@ build_stage2() {
 }
 
 build_stage3() {
-	echo "[3] gpu_db_probe.cu ($ARCH + URMA)"
+	echo "[3] gpu_db_probe (gcc URMA + nvcc CUDA — avoids nvcc/arm_neon clash)"
 	[ -x "$NVCC" ] || die "$NVCC (set CUDA_HOME or NVCC)"
 	[ -e "$U/lib/urma/core/include/urma_api.h" ] || die "urma headers (set U)"
 	if [ "$HAVE_URMA" != 1 ]; then
@@ -229,11 +229,13 @@ build_stage3() {
 		die "liburma.so (set I=... or LIBURMA=...)"
 	fi
 	LDIR=$(lib_dir_for_link)
-	# nvcc does not accept gcc-style -Wl,-rpath; pass rpath via -Xlinker.
-	"$NVCC" -O2 -arch="$ARCH" -o gpu_db_probe gpu_db_probe.cu \
-		"${URMA_CFLAGS[@]}" \
+	# URMA + udma_u_common.h must be gcc; nvcc chokes on GCC 12 arm_neon.h.
+	gcc -O2 -Wall -c -o gpu_db_urma.o gpu_db_urma.c "${URMA_CFLAGS[@]}"
+	"$NVCC" -O2 -arch="$ARCH" -c -o gpu_db_probe.o gpu_db_probe.cu
+	"$NVCC" -O2 -arch="$ARCH" -o gpu_db_probe gpu_db_probe.o gpu_db_urma.o \
 		-L"$LDIR" -lurma -ldl -lpthread \
 		-Xlinker -rpath -Xlinker "$LDIR"
+	rm -f gpu_db_urma.o gpu_db_probe.o
 	echo "      -> $(stat -c %s gpu_db_probe) B"
 }
 
