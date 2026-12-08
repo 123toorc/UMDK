@@ -11,19 +11,24 @@ sink flush / DevCtl save-restore patterns from `gda_ns_cuda` and `gda_doorbell`.
 
 ## Build (on the 4090 host)
 
-`liburma.so` is **not** under `/usr/local` by default. Point `I` at the
-install/isolate prefix (directory that contains `lib/liburma.so`), or set
-`LIBURMA` to the `.so` path:
+Point `I` at the isolate prefix (`lib/liburma.so`). **Compile without
+`sudo` / `run.sh`** — those flip `$HOME` to `/root` and make the script pick
+system `/usr/lib64/liburma`, which is wrong for isolate workflows.
 
 ```bash
 cd test/urma/gda_ns_4090
-find /home /opt /usr -name 'liburma.so' 2>/dev/null | head
-# typical after ./isolate_umdk_gpu.sh:
-I=$HOME/umdk_gpu_isolated CUDA_HOME=/usr/local/cuda ARCH=sm_89 ./build.sh
+# after ./isolate_umdk_gpu.sh → /home/tong/umdk_gpu_isolated:
+I=/home/tong/umdk_gpu_isolated CUDA_HOME=/usr/local/cuda ARCH=sm_89 ./build.sh
 # or:
-LIBURMA=/path/to/liburma.so ./build.sh
-# CUDA-only (no URMA) while locating the library:
+LIBURMA=/home/tong/umdk_gpu_isolated/lib/liburma.so ./build.sh
+# CUDA-only (no URMA):
 ./build.sh stage2
+```
+
+Then run stage1 with the isolate runner if you want that `liburma`:
+
+```bash
+sudo /home/tong/umdk_gpu_isolated/run.sh ./01_cpu_db_baseline.sh
 ```
 
 ## Run (exact order)
