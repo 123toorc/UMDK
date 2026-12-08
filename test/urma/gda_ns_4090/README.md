@@ -11,10 +11,19 @@ sink flush / DevCtl save-restore patterns from `gda_ns_cuda` and `gda_doorbell`.
 
 ## Build (on the 4090 host)
 
+`liburma.so` is **not** under `/usr/local` by default. Point `I` at the
+install/isolate prefix (directory that contains `lib/liburma.so`), or set
+`LIBURMA` to the `.so` path:
+
 ```bash
 cd test/urma/gda_ns_4090
-I=/path/to/umdk_prefix CUDA_HOME=/usr/local/cuda ARCH=sm_89 ./build.sh
-# or piecemeal: ./build.sh stage1 | stage2 | stage3
+find /home /opt /usr -name 'liburma.so' 2>/dev/null | head
+# typical after ./isolate_umdk_gpu.sh:
+I=$HOME/umdk_gpu_isolated CUDA_HOME=/usr/local/cuda ARCH=sm_89 ./build.sh
+# or:
+LIBURMA=/path/to/liburma.so ./build.sh
+# CUDA-only (no URMA) while locating the library:
+./build.sh stage2
 ```
 
 ## Run (exact order)
