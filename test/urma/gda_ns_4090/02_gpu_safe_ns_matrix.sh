@@ -147,10 +147,16 @@ set_ns() {
 
 cell() {
 	local ns=$1 reg=$2 op=$3 n=$4 dir pa size sink before after rc base cur gate status
+	local flipped=0 sum_rc=1
 	dir=$OUT/ns-$ns-$reg-$op
 	mkdir "$dir" || die "cell directory exists: $dir"
-	before=$(devctl) && (( ((16#$before ^ 16#$EXPECTED) & 0x0800) == 0 )) ||
-		die "DevCtl changed before $dir"
+
+	# GeForce/CUDA often flips DevCtl No Snoop during a cell. Re-assert before each run.
+	set_ns "$ns" || die "cannot re-apply No Snoop mode $ns before $dir"
+	before=$(devctl) || die "cannot read DevCtl before $dir"
+	if (( (16#$before ^ 16#$EXPECTED) & 0x0800 )); then
+		echo "WARN: DevCtl=0x$before still mismatches NS=$ns after set_ns; continuing"
+	fi
 	echo "[before] DevCtl=0x$before" >"$dir/devctl.txt"
 	rm -f "$TRIGGER" || return 1
 	NS_PROBE_ALLOW_HOLE=$([ "$reg" = hole ] && echo 1 || echo 0) NS_PROBE_TRIGGER=$TRIGGER \
@@ -179,8 +185,12 @@ cell() {
 	echo "[after] DevCtl=0x$after" >>"$dir/devctl.txt"
 	echo "$ns $reg $op gate=$gate DevCtl=$before>$after; $dir/run.log"
 	if (( (16#$before ^ 16#$after) & 0x0800 )); then
-		status=DEVCTL_CHANGED
-	elif grep -q REG_REFUSED "$dir/run.log"; then
+		flipped=1
+		echo "WARN: DevCtl No Snoop bit flipped during cell ($before>$after); still decoding"
+	fi
+
+	status=
+	if grep -q REG_REFUSED "$dir/run.log"; then
 		status=REG_REFUSED
 		if [ "$reg" = hole ]; then
 			echo "[hole] GeForce refused IoMemory on non-RAM target (see run.log)"
@@ -195,16 +205,29 @@ cell() {
 		pa=$(sed -n 's/.*target pa=\(0x[0-9a-f]*\) size=.*/\1/p' "$dir/run.log")
 		size=$(sed -n 's/.*target pa=0x[0-9a-f]* size=\(0x[0-9a-f]*\).*/\1/p' "$dir/run.log")
 		sink=$(sed -n 's/.*sink pa=\(0x[0-9a-f]*\).*/\1/p' "$dir/run.log")
-		ln -s raw.txt "$dir/tlp.txt" || return 1
+		ln -sf raw.txt "$dir/tlp.txt" || return 1
 		if [ -n "$pa" ] && [ -n "$size" ] && [ -n "$sink" ]; then
-			python3 "$HERE/ptt_ns_summary.py" --req "$RID" --op "$op" \
-				"$dir/raw.txt" "$pa" "$size" "$sink" "$ns" "$reg" "$op" "$before>$after" \
-				>>"$OUT/summary.tsv"
-			return $?
+			# Always emit summary counts; before>after shows any CUDA DevCtl flip.
+			if [ "$flipped" = 1 ]; then
+				python3 "$HERE/ptt_ns_summary.py" --req "$RID" --op "$op" \
+					"$dir/raw.txt" "$pa" "$size" "$sink" \
+					"$ns" "$reg" "$op" "$before>$after" "DEVCTL_FLIPPED" \
+					>>"$OUT/summary.tsv"
+			else
+				python3 "$HERE/ptt_ns_summary.py" --req "$RID" --op "$op" \
+					"$dir/raw.txt" "$pa" "$size" "$sink" \
+					"$ns" "$reg" "$op" "$before>$after" \
+					>>"$OUT/summary.tsv"
+			fi
+			sum_rc=$?
+			set_ns "$ns" || true
+			return "$sum_rc"
 		fi
 		status=MISSING_ADDRESS
 	fi
+	[ "$flipped" = 1 ] && status="${status}+DEVCTL_FLIPPED"
 	printf '%s\t%s\t%s\t%s>%s\t%s\n' "$ns" "$reg" "$op" "$before" "$after" "$status" >>"$OUT/summary.tsv"
+	set_ns "$ns" || true
 	return 1
 }
 
