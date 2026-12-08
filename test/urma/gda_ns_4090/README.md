@@ -44,6 +44,10 @@ sudo GDA_GPU_DB=1 GDA_DB_MODE=write ./03_gpu_doorbell_ptt.sh
 
 ### Stage 1 notes
 
+Two `urma_post` WRITE loopbacks (CQE + payload). liburma rings the doorbell
+through the default Device-nGnRnE mmap. Raw WQE-copy replay is not used (it
+returns `ACK_TIMEOUT_ERR` / status=9 on this stack).
+
 CPU doorbell stores go over **UB**, not the GPU PCIe root port. `hisi_ptt` on
 the NVIDIA RP will **not** see them — the script prints that.
 
