@@ -6,6 +6,14 @@
  *
  * WARNING: without host PAB 0x01DC4403, a GPU doorbell write can hang the box.
  * Capture script requires GDA_GPU_DB=1.
+ *
+ * Doorbell registration (GDA_DB_REG, default auto = udma,devmem,mapped):
+ *   udma    cudaHostRegister(IoMemory) on the liburma doorbell mmap
+ *   devmem  mmap the doorbell PA via /dev/mem, then IoMemory on that page
+ *   mapped  cudaHostRegister(Mapped) on the liburma mmap (needs RmSysmemNoSnoop
+ *           0x2 for SYS_NONCOH; RM normally refuses cached flags on MMIO)
+ * Registration never touches the doorbell. GDA_DB_PA overrides the PA (page or
+ * register address) when /proc/self/pagemap cannot resolve it.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -77,6 +85,82 @@ static uint64_t va_to_pa(void *va, size_t pg)
 	return (ent & ((1ull << 55) - 1)) * pg;
 }
 
+static void log_vma_flags(void *va)
+{
+	char line[512], perm[8];
+	unsigned long lo, hi;
+	int hit = 0;
+	FILE *f = fopen("/proc/self/smaps", "r");
+
+	if (!f)
+		return;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) == 3) {
+			hit = (uintptr_t)va >= lo && (uintptr_t)va < hi;
+			if (hit)
+				LOG("[db] vma %s", line);
+		} else if (hit && !strncmp(line, "VmFlags:", 8)) {
+			LOG("[db] vma %s", line);
+			LOG("[db] vma io=%d pfnmap=%d\n", strstr(line, " io") != NULL,
+			    strstr(line, " pf") != NULL);
+			break;
+		}
+	}
+	fclose(f);
+}
+
+static int pa_bits(uint64_t pa)
+{
+	int b = 0;
+
+	while (pa) {
+		b++;
+		pa >>= 1;
+	}
+	return b;
+}
+
+static void *map_devmem(uint64_t pa_page, size_t pg)
+{
+	void *p;
+	int fd = open("/dev/mem", O_RDWR | O_SYNC);
+
+	if (fd < 0) {
+		LOG("[db] devmem: open /dev/mem errno=%d (%s)\n", errno, strerror(errno));
+		return NULL;
+	}
+	p = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)pa_page);
+	close(fd);
+	if (p == MAP_FAILED) {
+		LOG("[db] devmem: mmap pa=0x%llx errno=%d (%s)%s\n",
+		    (unsigned long long)pa_page, errno, strerror(errno),
+		    errno == EPERM ? " -- STRICT_DEVMEM/IO_STRICT_DEVMEM; boot with iomem=relaxed" : "");
+		return NULL;
+	}
+	return p;
+}
+
+/* Returns 0 and sets *gpu on success; never dereferences va. */
+static int try_register(const char *how, void *va, size_t pg, unsigned int flags,
+			void **gpu)
+{
+	cudaError_t e = cudaHostRegister(va, pg, flags);
+
+	LOG("[db] reg %-6s va=%p flags=0x%x rc=%d (%s)\n", how, va, flags, (int)e,
+	    cudaGetErrorString(e));
+	if (e != cudaSuccess) {
+		(void)cudaGetLastError();
+		return -1;
+	}
+	if (cudaHostGetDevicePointer(gpu, va, 0) != cudaSuccess) {
+		LOG("[db] reg %-6s get device pointer failed\n", how);
+		(void)cudaGetLastError();
+		(void)cudaHostUnregister(va);
+		return -1;
+	}
+	return 0;
+}
+
 /* CUDA ordinal of GDA_EXPECT_BDF (device 0 when unset), or -1. */
 static int pick_device(void)
 {
@@ -110,7 +194,9 @@ int main(int argc, char **argv)
 	unsigned long flush = env_ul("NS_PROBE_FLUSH", DEFAULT_FLUSH);
 	void *db_page = NULL, *db_gpu = NULL, *sink = NULL, *sink_gpu = NULL;
 	uintptr_t db_off = 0;
-	uint64_t sink_pa = 0;
+	uint64_t sink_pa = 0, db_pa = 0;
+	unsigned long dma_bits = env_ul("GDA_DMA_MASK_BITS", 0);
+	const char *reg_how, *reg_used = NULL;
 	char bus[32] = "";
 	cudaError_t e;
 	int mode = 0;
@@ -160,7 +246,23 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	LOG("[db] mmap page=%p reg_off=0x%lx\n", db_page, (unsigned long)db_off);
-	LOG("[db] target is UDMA doorbell (IoMemory); PA from kernel/iomem if needed\n");
+	log_vma_flags(db_page);
+	db_pa = env_ul("GDA_DB_PA", 0);
+	if (db_pa)
+		db_pa &= ~(uint64_t)(pg - 1);
+	else
+		db_pa = va_to_pa(db_page, pg);
+	if (db_pa) {
+		LOG("[db] pa page=0x%llx reg=0x%llx bits=%d (%s)\n",
+		    (unsigned long long)db_pa, (unsigned long long)(db_pa + db_off),
+		    pa_bits(db_pa + db_off), getenv("GDA_DB_PA") ? "GDA_DB_PA" : "pagemap");
+		if (dma_bits && pa_bits(db_pa + db_off) > (int)dma_bits)
+			LOG("[db] WARN pa above GPU dma_mask_bits=%lu: without an IOMMU "
+			    "dma_map_resource fails (dmesg: Failed to DMA map MMIO range)\n",
+			    dma_bits);
+	} else {
+		LOG("[db] pa unknown (pagemap gave 0; run as root or set GDA_DB_PA)\n");
+	}
 
 	sink = aligned_alloc(pg, pg);
 	if (!sink)
@@ -180,19 +282,43 @@ int main(int argc, char **argv)
 	}
 	LOG("[ns] sink pa=0x%llx\n", (unsigned long long)sink_pa);
 
-	e = cudaHostRegister(db_page, pg,
-			     cudaHostRegisterIoMemory | cudaHostRegisterMapped);
-	LOG("[db] cudaHostRegister(IoMemory) rc=%d (%s)\n", (int)e,
-	    cudaGetErrorString(e));
-	if (e != cudaSuccess) {
-		LOG("[db] REG_REFUSED: GeForce/CUDA refused IoMemory on doorbell page\n");
+	reg_how = getenv("GDA_DB_REG");
+	if (!reg_how || !*reg_how)
+		reg_how = "auto";
+	if (!db_gpu && (!strcmp(reg_how, "auto") || !strcmp(reg_how, "udma")) &&
+	    !try_register("udma", db_page, pg,
+			  cudaHostRegisterIoMemory | cudaHostRegisterMapped, &db_gpu))
+		reg_used = "udma";
+	if (!db_gpu && (!strcmp(reg_how, "auto") || !strcmp(reg_how, "devmem"))) {
+		void *alt = NULL;
+
+		if (db_pa)
+			alt = map_devmem(db_pa, pg);
+		else
+			LOG("[db] reg devmem skipped: doorbell PA unknown (set GDA_DB_PA)\n");
+
+		if (alt && !try_register("devmem", alt, pg,
+					 cudaHostRegisterIoMemory | cudaHostRegisterMapped,
+					 &db_gpu)) {
+			reg_used = "devmem";
+			log_vma_flags(alt);
+		} else if (alt) {
+			munmap(alt, pg);
+		}
+	}
+	if (!db_gpu && (!strcmp(reg_how, "auto") || !strcmp(reg_how, "mapped")) &&
+	    !try_register("mapped", db_page, pg, cudaHostRegisterMapped, &db_gpu))
+		reg_used = "mapped";
+	if (reg_used && !strcmp(reg_used, "mapped"))
+		LOG("[db] WARN mapped: SYS_NONCOH only with RmSysmemNoSnoop 0x2; check "
+		    "dmesg 'RmSysmemNoSnoop' before any write\n");
+	if (!db_gpu) {
+		LOG("[db] REG_REFUSED: no registration path worked (GDA_DB_REG=%s); "
+		    "see dmesg NVRM lines\n", reg_how);
 		LOG("[db] ==== nothing was sent to the doorbell ====\n");
 		return 3;
 	}
-	if (cudaHostGetDevicePointer(&db_gpu, db_page, 0) != cudaSuccess) {
-		LOG("[db] get device pointer failed\n");
-		return 1;
-	}
+	LOG("[db] REGISTERED via %s\n", reg_used);
 	LOG("[db] gpu va=0x%lx (page+0x%lx)\n",
 	    (unsigned long)((uintptr_t)db_gpu + db_off), (unsigned long)db_off);
 	LOG("[ns] target pa=doorbell (page+0x%lx) size=0x%zx\n",

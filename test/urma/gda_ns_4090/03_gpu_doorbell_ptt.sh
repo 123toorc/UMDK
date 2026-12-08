@@ -11,6 +11,10 @@
 # attributes, not the endpoint TLP NS bit.
 #
 # Env: BDF PTT PTT_FILTER REQ CPU DEV (see gda_env.sh), EID, AUX, OUT, PROBE.
+#      GDA_DB_REG=auto|udma|devmem|mapped (how the doorbell page is registered
+#      with CUDA), GDA_DB_PA=<doorbell PA> if pagemap cannot resolve it.
+# write/read refuse to run until a GDA_DB_MODE=none rehearsal has registered
+# the doorbell (REG_STAMP), unless FORCE=1; they reuse the method that worked.
 #
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,6 +27,7 @@ EID=${EID:-0}
 GDA_DB_MODE=${GDA_DB_MODE:-none}
 PROBE=${PROBE:-$HERE/gpu_db_probe}
 STAGE2_STAMP=${STAGE2_STAMP:-/var/tmp/gda-ns-4090-stage2.ok}
+REG_STAMP=${REG_STAMP:-/var/tmp/gda-ns-4090-db-reg.ok}
 MOCK=${MOCK:-0}
 
 if [ "$MOCK" = 1 ]; then
@@ -42,6 +47,12 @@ case $GDA_DB_MODE in
 none | write | read) ;;
 *) die "GDA_DB_MODE=$GDA_DB_MODE, want none|write|read" ;;
 esac
+if [ "$GDA_DB_MODE" != none ] && [ "${FORCE:-0}" != 1 ]; then
+	[ -s "$REG_STAMP" ] || die "no doorbell registration yet ($REG_STAMP). Run GDA_DB_MODE=none first"
+	GDA_DB_REG=${GDA_DB_REG:-$(cat "$REG_STAMP")}
+fi
+GDA_DB_REG=${GDA_DB_REG:-auto}
+DMA_BITS=$(cat "$PCI_SYSFS/$BDF/dma_mask_bits" 2>/dev/null || true)
 
 gda_preflight
 gda_pick_dev
@@ -51,6 +62,7 @@ export GDA_EXPECT_BDF=$BDF
 
 echo "=== stage3: GPU doorbell PTT ==="
 echo "gpu=$BDF ptt=$PTT filter=$REQ cpu=$CPU dev=$DEV ($DEV_SRC) eid=$EID mode=$GDA_DB_MODE out=$OUT"
+echo "reg=$GDA_DB_REG pa=${GDA_DB_PA:-auto} gpu_dma_mask_bits=${DMA_BITS:-?}"
 echo "WARNING: GDA_DB_MODE=write|read can hang the box without PAB 0x01DC4403."
 if [ "$GDA_DB_MODE" != none ]; then
 	echo "!!! Ctrl-C within 5 seconds to abort real doorbell access."
@@ -73,7 +85,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 rm -f "$TRIGGER"
-GDA_DB_MODE=$GDA_DB_MODE NS_PROBE_TRIGGER=$TRIGGER \
+dmesg_base=$(dmesg 2>/dev/null | wc -l)
+GDA_DB_MODE=$GDA_DB_MODE NS_PROBE_TRIGGER=$TRIGGER GDA_DB_REG=$GDA_DB_REG \
+GDA_DB_PA=${GDA_DB_PA:-} GDA_DMA_MASK_BITS=${DMA_BITS:-0} \
 perf record -C "$CPU" -m "4M,$AUX" --no-buildid -o "$OUT/ptt.data" \
 	-e "$PTT/filter=$REQ,type=7,direction=2,format=1/" \
 	-- stdbuf -oL -eL "$PROBE" "$DEV" "$EID" >"$OUT/run.log" 2>&1 &
@@ -100,6 +114,16 @@ rc=$?
 capture_pid=
 
 echo "gate=$gate rc=$rc"
+dmesg 2>/dev/null | tail -n +"$((dmesg_base + 1))" >"$OUT/dmesg.txt"
+grep -E '^\[db\] (vma|pa|reg|REG|WARN|devmem)' "$OUT/run.log" || true
+reg_used=$(sed -n 's/^\[db\] REGISTERED via \([a-z]*\).*/\1/p' "$OUT/run.log" | tail -1)
+if [ -n "$reg_used" ]; then
+	[ "$GDA_DB_MODE" = none ] && echo "$reg_used" >"$REG_STAMP"
+	echo "doorbell registered via $reg_used (stamp $REG_STAMP)"
+else
+	echo "doorbell NOT registered; kernel log in $OUT/dmesg.txt:"
+	grep -iE 'NVRM|nvidia|devmem|DMA map' "$OUT/dmesg.txt" | tail -20 || true
+fi
 tail -20 "$OUT/run.log" || true
 if [ "$gate" = OK ] && [ -s "$OUT/ptt.data" ]; then
 	python3 "$HERE/ptt_raw_scan.py" "$OUT/ptt.data" >"$OUT/tlp.txt" 2>"$OUT/raw.err" || true

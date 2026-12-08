@@ -93,6 +93,21 @@ doorbell mmap. CPU doorbell stores go over UB, so PTT on the GPU root port
 does not see them. Stage 3 refuses without `GDA_GPU_DB=1` and the stage 2
 stamp (`FORCE=1` skips the stamp).
 
+Stage 3 doorbell registration (`GDA_DB_REG`, default `auto`), tried in order,
+none of which touches the doorbell:
+
+| method | what | notes |
+|--------|------|-------|
+| `udma` | `cudaHostRegister(IoMemory)` on the liburma doorbell mmap | |
+| `devmem` | mmap the doorbell PA via `/dev/mem`, `IoMemory` on it | PA from pagemap or `GDA_DB_PA`; `EPERM` = `IO_STRICT_DEVMEM`, boot `iomem=relaxed` |
+| `mapped` | `cudaHostRegister(Mapped)` on the liburma mmap | `SYS_NONCOH` only with `RmSysmemNoSnoop` 0x2 |
+
+`run.log` shows the doorbell VMA flags, PA and bit width; a PA wider than the
+GPU `dma_mask_bits` needs an IOMMU (`dmesg`: `Failed to DMA map MMIO range`).
+New kernel lines land in `<out>/dmesg.txt`. A `GDA_DB_MODE=none` rehearsal
+that registers writes the method to `/var/tmp/gda-ns-4090-db-reg.ok`;
+`write`/`read` refuse without it (`FORCE=1` overrides) and reuse that method.
+
 ## Mock (no GPU)
 
 ```bash
