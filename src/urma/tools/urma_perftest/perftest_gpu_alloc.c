@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <malloc.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,16 +83,70 @@ static void unmap_gpu_bar(perftest_gpu_buffer_t *buf)
     buf->bar_mh = 0;
 }
 
+static void bar_memory_fence(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ __volatile__("mfence" ::: "memory");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("dmb sy" ::: "memory");
+#else
+    __sync_synchronize();
+#endif
+}
+
+static int bar_selftest(perftest_gpu_buffer_t *out)
+{
+    perftest_gdr_mh_t mh;
+    char poke = 0x5a;
+    char got = 0;
+    void *bar;
+
+    if (out == NULL || !perftest_gpu_has_bar_map(out)) {
+        return -1;
+    }
+    if (!perftest_gdrcopy_has_copy_ops()) {
+        return -1;
+    }
+    bar = out->bar_cpu_base;
+    mh.h = out->bar_mh;
+    if (perftest_gdrcopy_copy_to(mh, bar, &poke, 1) != 0) {
+        GA_LOG("BAR selftest: gdr_copy_to_mapping failed");
+        return -1;
+    }
+    bar_memory_fence();
+    if (perftest_gdrcopy_copy_from(mh, &got, bar, 1) != 0) {
+        GA_LOG("BAR selftest: gdr_copy_from_mapping failed");
+        return -1;
+    }
+    poke = 0;
+    (void)perftest_gdrcopy_copy_to(mh, bar, &poke, 1);
+    bar_memory_fence();
+    if (got != 0x5a) {
+        GA_LOG("BAR selftest FAIL: wrote 0x5a read 0x%02x", (unsigned char)got);
+        return -1;
+    }
+    GA_LOG("BAR selftest OK (gdr_copy_to/from)");
+    return 0;
+}
+
 static int setup_cpu_flag_access(perftest_gpu_buffer_t *out)
 {
-    /* MACA libgdrapi.so.2 relocates mcMemRemap; NVIDIA gdrcopy does not.
-     * Opening it from metax_lib/LD_LIBRARY_PATH aborts the process. */
-    if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
-        GA_LOG("MetaX: skip gdrcopy BAR, 1B mcMemcpy flag fallback");
-        return alloc_cpu_flag_scratch(out);
-    }
+    /*
+     * Try MACA/NVIDIA libgdrapi BAR. write_lat must NOT busy-wait on a WC
+     * mapped *ptr: stores may not reach HBM before the NIC DMA-reads the
+     * last-byte doorbell, so both sides spin forever.
+     * Keep a 1B memcpy scratch always (fallback + hang diagnostics).
+     */
     if (try_map_gpu_bar(out) == 0) {
-        return 0;
+        if (!perftest_gdrcopy_has_copy_ops()) {
+            GA_LOG("libgdrapi has no gdr_copy_*; write_lat flags use 1B memcpy "
+                   "(WC *ptr would hang forever)");
+        } else if (bar_selftest(out) != 0) {
+            GA_LOG("BAR selftest failed, unmap, write_lat flags use memcpy");
+            unmap_gpu_bar(out);
+        }
+    } else if (out != NULL && out->strategy == PERFTEST_GPU_ALLOC_METAX) {
+        GA_LOG("MetaX: GDR BAR unavailable, 1B mcMemcpy flag fallback");
     }
     return alloc_cpu_flag_scratch(out);
 }
@@ -310,15 +365,22 @@ static int try_alloc_peermem(size_t size, size_t alignment,
     return 0;
 }
 
-/* Kernel MetaX acquire_mem aligns to PAGE_SIZE, not NVIDIA 64KB. */
-#define PERFTEST_METAX_SEG_ALIGN ((size_t)4096u)
+/* PAGE_SIZE for kernel MetaX pin; 64KB so MACA gdr_pin GPU pages match. */
+#define PERFTEST_METAX_SEG_ALIGN ((size_t)(64u * 1024u))
+
+static void *align_up_ptr(void *p, size_t align)
+{
+    return (void *)(((uintptr_t)p + (align - 1u)) & ~(uintptr_t)(align - 1u));
+}
 
 /* --gpu-mode=metax: MACA mcMalloc GPU VA; kernel pins via gpu_vendor=metax. */
 static int try_alloc_metax(size_t size, size_t alignment,
                            perftest_gpu_buffer_t *out)
 {
-    void *dptr = NULL;
+    void *raw = NULL;
+    void *aligned;
     size_t alloc_size = align_up_size(size, PERFTEST_METAX_SEG_ALIGN);
+    size_t raw_size = alloc_size + PERFTEST_METAX_SEG_ALIGN;
 
     (void)alignment;
 
@@ -334,25 +396,32 @@ static int try_alloc_metax(size_t size, size_t alignment,
         GA_LOG("FAIL: mcSetDevice(%d)", g_gpu_dev_id);
         return -1;
     }
-    if (perftest_metax_mem_alloc(alloc_size, &dptr) != 0) {
+    /*
+     * Over-allocate one GPU page so the registered VA is 64KB-aligned.
+     * gdr_pin/gdr_map typically reject unaligned device pointers and would
+     * otherwise silently fall back to 1B mcMemcpy doorbells.
+     */
+    if (perftest_metax_mem_alloc(raw_size, &raw) != 0) {
         GA_LOG("FAIL: mcMalloc");
         return -1;
     }
+    aligned = align_up_ptr(raw, PERFTEST_METAX_SEG_ALIGN);
 
     memset(out, 0, sizeof(*out));
-    out->addr = dptr;
-    out->gpu_ptr = dptr;
+    out->addr = aligned;
+    out->gpu_ptr = aligned;
+    out->gpu_alloc_base = raw;
     out->size = alloc_size;
     out->dmabuf_fd = -1;
     out->strategy = PERFTEST_GPU_ALLOC_METAX;
     if (setup_cpu_flag_access(out) != 0) {
-        (void)perftest_metax_mem_free(dptr);
+        (void)perftest_metax_mem_free(raw);
         memset(out, 0, sizeof(*out));
         return -1;
     }
 
-    GA_LOG("OK: dptr=%p req=%zu alloc=%zu device=%d bar=%s",
-           dptr, size, alloc_size, g_gpu_dev_id,
+    GA_LOG("OK: raw=%p aligned=%p req=%zu alloc=%zu device=%d bar=%s",
+           raw, aligned, size, alloc_size, g_gpu_dev_id,
            out->bar_cpu_base != NULL ? "mapped" : "d2h-fallback");
     return 0;
 }
@@ -621,17 +690,52 @@ void *perftest_gpu_bar_from_gpu(const perftest_gpu_buffer_t *buf, void *gpu_va)
     return (char *)buf->bar_cpu_base + off;
 }
 
+static int gpu_bar_span(const perftest_gpu_buffer_t *buf, void *gpu_va, size_t n,
+                        void **bar_out)
+{
+    uintptr_t gpu_base;
+    uintptr_t gpu;
+    uintptr_t off;
+
+    if (bar_out == NULL || n == 0 || !perftest_gpu_has_bar_map(buf) ||
+        gpu_va == NULL) {
+        return -1;
+    }
+    gpu_base = (uintptr_t)buf->gpu_ptr;
+    gpu = (uintptr_t)gpu_va;
+    if (gpu < gpu_base) {
+        return -1;
+    }
+    off = gpu - gpu_base;
+    if (off >= buf->bar_map_size || n > buf->bar_map_size - off) {
+        return -1;
+    }
+    *bar_out = (char *)buf->bar_cpu_base + off;
+    return 0;
+}
+
 bool perftest_gpu_needs_cpu_flag(const perftest_gpu_buffer_t *buf)
 {
     if (buf == NULL || buf->cpu_flag == NULL) {
         return false;
     }
-    if (perftest_gpu_has_bar_map(buf)) {
+    if (perftest_gpu_has_bar_map(buf) && perftest_gdrcopy_has_copy_ops()) {
         return false;
     }
     return buf->strategy == PERFTEST_GPU_ALLOC_PEERMEM ||
            buf->strategy == PERFTEST_GPU_ALLOC_GDR ||
            buf->strategy == PERFTEST_GPU_ALLOC_METAX;
+}
+
+const char *perftest_gpu_flag_path(const perftest_gpu_buffer_t *buf)
+{
+    if (!perftest_gpu_is_device_va(buf)) {
+        return "host";
+    }
+    if (perftest_gpu_has_bar_map(buf) && perftest_gdrcopy_has_copy_ops()) {
+        return "gdr-copy";
+    }
+    return "memcpy";
 }
 
 static int gpu_memcpy_d2h(void *host, void *dev, size_t n)
@@ -658,7 +762,24 @@ static int gpu_memcpy_h2d(void *dev, const void *host, size_t n)
 
 int perftest_gpu_flag_load(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char *out)
 {
-    if (!perftest_gpu_needs_cpu_flag(buf) || gpu_flag_va == NULL || out == NULL) {
+    void *bar;
+    perftest_gdr_mh_t mh;
+    char tmp;
+
+    if (!perftest_gpu_is_device_va(buf) || gpu_flag_va == NULL || out == NULL) {
+        return -1;
+    }
+
+    bar = perftest_gpu_bar_from_gpu(buf, gpu_flag_va);
+    if (bar != NULL && perftest_gdrcopy_has_copy_ops()) {
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_from(mh, &tmp, bar, 1) == 0) {
+            *out = tmp;
+            return 0;
+        }
+    }
+
+    if (buf->cpu_flag == NULL) {
         return -1;
     }
     if (gpu_memcpy_d2h(buf->cpu_flag, gpu_flag_va, 1) != 0) {
@@ -670,11 +791,76 @@ int perftest_gpu_flag_load(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char *
 
 int perftest_gpu_flag_store(perftest_gpu_buffer_t *buf, void *gpu_flag_va, char val)
 {
-    if (!perftest_gpu_needs_cpu_flag(buf) || gpu_flag_va == NULL) {
+    void *bar;
+    perftest_gdr_mh_t mh;
+
+    if (!perftest_gpu_is_device_va(buf) || gpu_flag_va == NULL) {
+        return -1;
+    }
+
+    bar = perftest_gpu_bar_from_gpu(buf, gpu_flag_va);
+    if (bar != NULL && perftest_gdrcopy_has_copy_ops()) {
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_to(mh, bar, &val, 1) == 0) {
+            bar_memory_fence();
+            return 0;
+        }
+    }
+
+    if (buf->cpu_flag == NULL) {
         return -1;
     }
     *(volatile char *)buf->cpu_flag = val;
     return gpu_memcpy_h2d(gpu_flag_va, buf->cpu_flag, 1);
+}
+
+int perftest_gpu_copy_h2d(perftest_gpu_buffer_t *buf, void *gpu_va,
+                          const void *host, size_t n)
+{
+    void *bar = NULL;
+    perftest_gdr_mh_t mh;
+
+    if (gpu_va == NULL || host == NULL || n == 0) {
+        return -1;
+    }
+    if (gpu_bar_span(buf, gpu_va, n, &bar) == 0) {
+        if (!perftest_gdrcopy_has_copy_ops()) {
+            GA_LOG("H2D FAIL: BAR mapped but no gdr_copy_* (not using runtime memcpy)");
+            return -1;
+        }
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_to(mh, bar, host, n) != 0) {
+            GA_LOG("H2D FAIL: gdr_copy_to n=%zu gpu=%p bar=%p", n, gpu_va, bar);
+            return -1;
+        }
+        bar_memory_fence();
+        return 0;
+    }
+    return gpu_memcpy_h2d(gpu_va, host, n);
+}
+
+int perftest_gpu_copy_d2h(perftest_gpu_buffer_t *buf, void *host,
+                          void *gpu_va, size_t n)
+{
+    void *bar = NULL;
+    perftest_gdr_mh_t mh;
+
+    if (gpu_va == NULL || host == NULL || n == 0) {
+        return -1;
+    }
+    if (gpu_bar_span(buf, gpu_va, n, &bar) == 0) {
+        if (!perftest_gdrcopy_has_copy_ops()) {
+            GA_LOG("D2H FAIL: BAR mapped but no gdr_copy_* (not using runtime memcpy)");
+            return -1;
+        }
+        mh.h = buf->bar_mh;
+        if (perftest_gdrcopy_copy_from(mh, host, bar, n) != 0) {
+            GA_LOG("D2H FAIL: gdr_copy_from n=%zu gpu=%p bar=%p", n, gpu_va, bar);
+            return -1;
+        }
+        return 0;
+    }
+    return gpu_memcpy_d2h(host, gpu_va, n);
 }
 
 void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf)
@@ -708,7 +894,8 @@ void perftest_gpu_free_buffer(perftest_gpu_buffer_t *buf)
             }
             break;
         case PERFTEST_GPU_ALLOC_METAX:
-            (void)perftest_metax_mem_free(buf->gpu_ptr);
+            (void)perftest_metax_mem_free(buf->gpu_alloc_base != NULL ?
+                                          buf->gpu_alloc_base : buf->gpu_ptr);
             break;
         case PERFTEST_GPU_ALLOC_HOST_PROXY:
             if (perftest_cuda_is_loaded()) {

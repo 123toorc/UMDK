@@ -39,6 +39,7 @@ typedef mcError_t (*pfn_mcMalloc)(void **devPtr, size_t size);
 typedef mcError_t (*pfn_mcFree)(void *devPtr);
 typedef mcError_t (*pfn_mcMemcpy)(void *dst, const void *src, size_t count,
                                   int kind);
+typedef mcError_t (*pfn_mcDeviceSynchronize)(void);
 
 static int               g_loaded;
 static int               g_device_set;
@@ -48,6 +49,7 @@ static pfn_mcGetDeviceCount g_mcGetDeviceCount;
 static pfn_mcMalloc      g_mcMalloc;
 static pfn_mcFree        g_mcFree;
 static pfn_mcMemcpy      g_mcMemcpy;
+static pfn_mcDeviceSynchronize g_mcDeviceSynchronize;
 
 static int path_ok(const char *p)
 {
@@ -61,7 +63,15 @@ static void *try_dlopen(const char *path)
     if (!path_ok(path)) {
         return NULL;
     }
-    h = dlopen(path, RTLD_LAZY);
+    /*
+     * RTLD_GLOBAL so MACA libgdrapi can resolve mcMemRemap from this
+     * object instead of aborting the process on first gdr_open.
+     */
+    (void)dlerror();
+    h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    if (h == NULL) {
+        h = dlopen(path, RTLD_LAZY | RTLD_GLOBAL);
+    }
     if (h == NULL) {
         MX_LOG("dlopen %s failed: %s", path, dlerror());
     }
@@ -127,7 +137,11 @@ static void *open_mcruntime(void)
     }
 
     for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        h = dlopen(names[i], RTLD_LAZY);
+        (void)dlerror();
+        h = dlopen(names[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h == NULL) {
+            h = dlopen(names[i], RTLD_LAZY | RTLD_GLOBAL);
+        }
         if (h != NULL) {
             MX_LOG("loaded %s from default linker path", names[i]);
             return h;
@@ -165,6 +179,7 @@ int perftest_metax_loader_init(void)
     g_mcFree = must_sym(g_lib, "mcFree");
     g_mcMemcpy = must_sym(g_lib, "mcMemcpy");
     g_mcGetDeviceCount = dlsym(g_lib, "mcGetDeviceCount");
+    g_mcDeviceSynchronize = dlsym(g_lib, "mcDeviceSynchronize");
 
     if (g_mcSetDevice == NULL || g_mcMalloc == NULL ||
         g_mcFree == NULL || g_mcMemcpy == NULL) {
@@ -174,8 +189,23 @@ int perftest_metax_loader_init(void)
     }
 
     g_loaded = 1;
-    MX_LOG("loaded MetaX MACA runtime");
+    MX_LOG("loaded MetaX MACA runtime (mcMemRemap %s)",
+           perftest_metax_has_mc_mem_remap() ? "yes" : "NO — MACA libgdrapi BAR will fail");
+    if (!perftest_metax_has_mc_mem_remap()) {
+        MX_LOG("nm -D $MACA_PATH/lib/libmcruntime.so | grep mcMemRemap");
+    }
     return 0;
+}
+
+int perftest_metax_has_mc_mem_remap(void)
+{
+    if (!g_loaded) {
+        return 0;
+    }
+    if (g_lib != NULL && dlsym(g_lib, "mcMemRemap") != NULL) {
+        return 1;
+    }
+    return dlsym(RTLD_DEFAULT, "mcMemRemap") != NULL;
 }
 
 void perftest_metax_loader_fini(void)
@@ -191,6 +221,7 @@ void perftest_metax_loader_fini(void)
     g_mcMalloc = NULL;
     g_mcFree = NULL;
     g_mcMemcpy = NULL;
+    g_mcDeviceSynchronize = NULL;
 }
 
 int perftest_metax_is_loaded(void)
@@ -272,6 +303,9 @@ int perftest_metax_memcpy_d2h(void *host, void *dev, size_t n)
 
     if (!g_loaded || host == NULL || dev == NULL) {
         return -1;
+    }
+    if (g_mcDeviceSynchronize != NULL) {
+        (void)g_mcDeviceSynchronize();
     }
     err = g_mcMemcpy(host, dev, n, MC_MEMCPY_DEVICE_TO_HOST);
     if (err != MC_SUCCESS) {

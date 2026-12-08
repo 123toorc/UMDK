@@ -7,7 +7,9 @@
  * last-byte flags without cuMemcpyDtoH in the hot path.
  *
  * Runtime needs: gdrdrv.ko (or dmabuf mmap backend) + libgdrapi.so,
- * Tesla/Quadro GPU with GPUDirect RDMA. Disable with PERFTEST_DISABLE_GDRCOPY=1.
+ * Tesla/Quadro GPU with GPUDirect RDMA, or MetaX MACA libgdrapi after
+ * libmcruntime (RTLD_GLOBAL) so mcMemRemap resolves. Disable with
+ * PERFTEST_DISABLE_GDRCOPY=1.
  */
 
 #ifndef PERFTEST_GDRCOPY_LOADER_H
@@ -41,6 +43,13 @@ int  perftest_gdrcopy_map(void *gpu_va, size_t size,
                           void **out_map_raw, void **out_cpu_base,
                           perftest_gdr_mh_t *out_mh);
 int  perftest_gdrcopy_unmap(void *map_raw, size_t size, perftest_gdr_mh_t mh);
+
+/* 1 if gdr_copy_{to,from}_mapping resolved. WC BAR *ptr is not a substitute. */
+int  perftest_gdrcopy_has_copy_ops(void);
+int  perftest_gdrcopy_copy_from(perftest_gdr_mh_t mh, void *host, void *bar_ptr,
+                                size_t n);
+int  perftest_gdrcopy_copy_to(perftest_gdr_mh_t mh, void *bar_ptr,
+                              const void *host, size_t n);
 
 #ifdef __cplusplus
 }

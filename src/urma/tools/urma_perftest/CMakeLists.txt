@@ -3,7 +3,7 @@
 
 # perftest_mem_*.c: legacy pluggable-memory stubs (compile-time only).
 # Active GPU path: perftest_gpu_alloc + cuda/gdrcopy loaders + validation.
-# gdr-verify: plant magic in send, D2H-dump GPU recv after write_lat.
+# gdr-verify: plant magic in send, dump GPU recv after write_lat (gdr_copy on BAR).
 # Default ON so MetaX/NVIDIA DMA landing can be eyeballed; set OFF for perf numbers.
 option(PERFTEST_ENABLE_GPU_DEBUG
     "Enable GPU validation/gdr-verify diagnostics in urma_perftest" ON)

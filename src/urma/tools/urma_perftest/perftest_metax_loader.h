@@ -19,6 +19,8 @@ extern "C" {
 int  perftest_metax_loader_init(void);
 void perftest_metax_loader_fini(void);
 int  perftest_metax_is_loaded(void);
+/* 1 if libmcruntime (or RTLD_DEFAULT) exports mcMemRemap for MACA libgdrapi. */
+int  perftest_metax_has_mc_mem_remap(void);
 
 int  perftest_metax_set_device(int dev_id);
 int  perftest_metax_mem_alloc(size_t size, void **out_dptr);
