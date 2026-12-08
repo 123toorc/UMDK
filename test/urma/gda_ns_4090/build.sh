@@ -229,10 +229,11 @@ build_stage3() {
 		die "liburma.so (set I=... or LIBURMA=...)"
 	fi
 	LDIR=$(lib_dir_for_link)
+	# nvcc does not accept gcc-style -Wl,-rpath; pass rpath via -Xlinker.
 	"$NVCC" -O2 -arch="$ARCH" -o gpu_db_probe gpu_db_probe.cu \
 		"${URMA_CFLAGS[@]}" \
 		-L"$LDIR" -lurma -ldl -lpthread \
-		-Wl,-rpath,"$LDIR"
+		-Xlinker -rpath -Xlinker "$LDIR"
 	echo "      -> $(stat -c %s gpu_db_probe) B"
 }
 
